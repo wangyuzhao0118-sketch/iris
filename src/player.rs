@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
-use gpui::{Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Task, Window, canvas, div, prelude::*, px, surface};
+use std::sync::Arc;
+
+use gpui::{Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, Task, Window, canvas, div, img, prelude::*, px, surface};
 use image::Frame;
 use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
@@ -421,8 +423,29 @@ pub struct VideoView {
     dragging: bool,
     last_ui: Instant,
     last_save: Instant,
+    /// 第一帧出来之前先显示的缩略图（切换视频时不黑屏）
+    poster: Option<Arc<RenderImage>>,
+    /// 全屏时控制栏自动隐藏：上一帧是否全屏、最后一次动鼠标的时刻、是否已隐藏、鼠标是否停在控制栏上
+    fullscreen: bool,
+    last_move: Instant,
+    controls_hidden: bool,
+    hover_controls: bool,
+    /// 单击画面等一会儿再暂停，好和双击（全屏）区分开
+    _click: Option<Task<()>>,
     _ticker: Option<Task<()>>,
     _quit: gpui::Subscription,
+}
+
+/// 全屏时鼠标不动多久后隐藏控制栏
+const HIDE_CONTROLS_AFTER: Duration = Duration::from_secs(2);
+/// 单击和双击的分界
+const DOUBLE_CLICK_WAIT: Duration = Duration::from_millis(250);
+
+/// 隐藏鼠标指针，直到鼠标再动（macOS 自带的行为）
+fn hide_cursor_until_moved() {
+    unsafe {
+        let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: YES];
+    }
 }
 
 impl Drop for VideoView {
@@ -479,6 +502,12 @@ impl VideoView {
             dragging: false,
             last_ui: Instant::now(),
             last_save: Instant::now(),
+            poster: None,
+            fullscreen: false,
+            last_move: Instant::now(),
+            controls_hidden: false,
+            hover_controls: false,
+            _click: None,
             _ticker: None,
         }
     }
@@ -487,7 +516,7 @@ impl VideoView {
         match &self.native {
             None => format!("关闭 error={:?}", self.error),
             Some(n) => format!(
-                "播放={} 位置={:.1} 速度={} 超分={} 有画面={} 提示={:?} error={:?}",
+                "播放={} 位置={:.1} 速度={} 超分={} 有画面={} 封面={} 控制栏={} 提示={:?} error={:?}",
                 self.playing,
                 n.current(),
                 self.speed,
@@ -498,6 +527,8 @@ impl VideoView {
                     (true, None, _) => "开(不需要)".into(),
                 },
                 self.frame.is_some(),
+                self.poster.is_some(),
+                if self.controls_hidden { "隐藏" } else { "显示" },
                 self.notice.as_ref().map(|x| &x.0),
                 self.error
             ),
@@ -541,9 +572,17 @@ impl VideoView {
         cx.notify();
     }
 
+    /// 第一帧出来之前显示的图（Viewer 在打开后设置）
+    pub fn set_poster(&mut self, poster: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        self.poster = poster;
+        cx.notify();
+    }
+
     /// 关闭并记下播放位置
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.save_position();
+        self.poster = None;
+        self._click = None;
         self.native = None;
         self.path = None;
         self._ticker = None;
@@ -618,6 +657,12 @@ impl VideoView {
         }
         if self.playing && self.last_save.elapsed() > Duration::from_secs(10) {
             self.save_position();
+        }
+        // 全屏播放时鼠标一会儿不动，控制栏和指针一起藏起来
+        if self.fullscreen && self.playing && !self.controls_hidden && !self.hover_controls && !self.dragging && self.last_move.elapsed() > HIDE_CONTROLS_AFTER {
+            self.controls_hidden = true;
+            hide_cursor_until_moved();
+            dirty = true;
         }
         if dirty {
             cx.notify();
@@ -779,31 +824,168 @@ fn ctl(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful<
         .child(text.into())
 }
 
-impl Render for VideoView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl VideoView {
+    /// 单击画面：等一下，没有第二下才暂停 / 播放；双击：全屏
+    fn on_screen_click(&mut self, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if clicks >= 2 {
+            self._click = None;
+            window.toggle_fullscreen();
+            return;
+        }
+        self._click = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DOUBLE_CLICK_WAIT).await;
+            this.update(cx, |v, cx| v.toggle(cx)).ok();
+        }));
+    }
+
+    /// 进度条和按钮
+    fn controls(&self, fullscreen: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let progress = match self.dur {
             Some(d) if d > 0.0 => (self.pos / d).clamp(0.0, 1.0) as f32,
             _ => 0.0,
         };
         let bounds_cell = self.seek_bounds.clone();
+        let dispatch = |a: Box<dyn gpui::Action>| move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| window.dispatch_action(a.boxed_clone(), cx);
+        div()
+            .id("video-controls")
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|v, h: &bool, _, _| v.hover_controls = *h))
+            // 控制栏上的点击不要传到画面（单击画面是暂停）
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                // 进度条：点击或拖动跳转
+                div()
+                    .id("seek")
+                    .px_3()
+                    .pt_2()
+                    .h(px(18.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                        v.dragging = true;
+                        v.seek_at(ev.position.x, cx);
+                    }))
+                    .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                        if v.dragging {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                v.seek_at(ev.position.x, cx);
+                            } else {
+                                v.dragging = false;
+                            }
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(theme::border())
+                            .child(canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                            .child(div().h_full().rounded_full().bg(theme::accent()).w(gpui::relative(progress))),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(ctl("v-prev", "⏮").on_click(dispatch(Box::new(crate::viewer::Prev))))
+                    .child(ctl("v-back", "« 10").on_click(cx.listener(|v, _, _, cx| v.skip(-10.0, cx))))
+                    .child(ctl("v-play", if self.playing { "❚❚" } else { "▶" }).text_sm().on_click(cx.listener(|v, _, _, cx| v.toggle(cx))))
+                    .child(ctl("v-fwd", "10 »").on_click(cx.listener(|v, _, _, cx| v.skip(10.0, cx))))
+                    .child(ctl("v-next", "⏭").on_click(dispatch(Box::new(crate::viewer::Next))))
+                    .child(
+                        div()
+                            .pl_1()
+                            .flex_shrink_0()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .whitespace_nowrap()
+                            .child(format!("{} / {}", fmt_time(self.pos), self.dur.map(fmt_time).unwrap_or_else(|| "--:--".into()))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(theme::faint())
+                            .child("空格 播放/暂停 · ← → 快退/快进 · ↑ ↓ 上/下一个 · 双击 全屏"),
+                    )
+                    .child(
+                        ctl("v-sr", match (self.sr_on, self.sr_state, &self.sr) {
+                            (_, _, Some(Err(_))) => "超分 不可用".to_string(),
+                            (false, _, _) => "超分 关".to_string(),
+                            (true, Some((i, o, _)), _) => format!("超分 {:.1}×", o.0 as f64 / i.0 as f64),
+                            (true, None, _) => "超分 开".to_string(),
+                        })
+                        .when(self.sr_state.is_some(), |d| d.text_color(theme::accent()))
+                        .on_click(dispatch(Box::new(crate::viewer::ToggleSuperRes))),
+                    )
+                    .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.change_speed(0, cx))))
+                    .child(
+                        ctl("v-mute", if self.muted { "静音" } else { "声音" })
+                            .when(self.muted, |d| d.text_color(theme::accent()))
+                            .on_click(cx.listener(|v, _, _, cx| v.toggle_mute(cx))),
+                    )
+                    .child(ctl("v-list", "列表").on_click(dispatch(Box::new(crate::viewer::ToggleSidebar))))
+                    .child(ctl("v-full", if fullscreen { "退出全屏" } else { "全屏" }).on_click(|_, window, _| window.toggle_fullscreen())),
+            )
+    }
+}
+
+impl Render for VideoView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fs = window.is_fullscreen();
+        if fs != self.fullscreen {
+            self.fullscreen = fs;
+            self.controls_hidden = false;
+            self.last_move = Instant::now();
+        }
         let status = if let Some(e) = &self.error {
             Some(e.clone())
         } else if let Some((n, _)) = &self.notice {
             Some(n.clone())
-        } else if self.frame.is_none() && self.native.is_some() {
+        } else if self.frame.is_none() && self.native.is_some() && self.poster.is_none() {
             Some("正在打开…".to_string())
         } else {
             None
         };
         let has_player = self.native.is_some();
+        let show_controls = has_player && !(fs && self.controls_hidden);
+        // 全屏时控制栏浮在画面上（半透明），不全屏时在画面下面
+        let controls = show_controls.then(|| {
+            let c = self.controls(fs, cx);
+            if fs { c.absolute().left_0().right_0().bottom_0().bg(gpui::black().opacity(0.6)) } else { c.bg(theme::bar()) }
+        });
+        let poster = self.poster.clone().filter(|_| self.frame.is_none() && self.error.is_none());
         div()
             .id("video")
             .size_full()
+            .relative()
             .flex()
             .flex_col()
-            .bg(theme::stage())
+            .bg(if fs { gpui::black() } else { theme::stage() })
+            .on_mouse_move(cx.listener(|v, _: &MouseMoveEvent, _, cx| {
+                v.last_move = Instant::now();
+                if v.controls_hidden {
+                    v.controls_hidden = false;
+                    cx.notify();
+                }
+            }))
             .child(
-                // 画面：单击暂停 / 播放
+                // 画面：单击暂停 / 播放，双击全屏
                 div()
                     .id("video-screen")
                     .flex_1()
@@ -813,16 +995,13 @@ impl Render for VideoView {
                     .items_center()
                     .justify_center()
                     .when(has_player, |d| d.cursor_pointer())
-                    .on_click(cx.listener(|v, ev: &gpui::ClickEvent, _, cx| {
-                        if ev.click_count() == 1 {
-                            v.toggle(cx);
-                        }
-                    }))
+                    .on_click(cx.listener(|v, ev: &gpui::ClickEvent, window, cx| v.on_screen_click(ev.click_count(), window, cx)))
                     .child({
                         // 量出画面区域，超分按它决定放大到多大
                         let cell = self.screen.clone();
                         canvas(move |b, window, _| cell.set(Some((b, window.scale_factor()))), |_, _, _, _| {}).absolute().inset_0()
                     })
+                    .when_some(poster, |d, p| d.child(img(p).size_full().object_fit(ObjectFit::Contain)))
                     .when_some(self.frame.clone(), |d, f| d.child(surface(f).size_full()))
                     .when_some(status, |d, s| {
                         let center = self.error.is_some();
@@ -832,7 +1011,7 @@ impl Render for VideoView {
                                 .left_0()
                                 .right_0()
                                 .when(center, |d| d.top_0().bottom_0().items_center())
-                                .when(!center, |d| d.bottom_4())
+                                .when(!center, |d| d.bottom(px(if fs && show_controls { 84. } else { 16. })))
                                 .flex()
                                 .justify_center()
                                 .child(
@@ -849,85 +1028,7 @@ impl Render for VideoView {
                         )
                     }),
             )
-            .when(has_player, |d| {
-                d.child(
-                    // 进度条：点击或拖动跳转
-                    div()
-                        .id("seek")
-                        .px_3()
-                        .pt_2()
-                        .h(px(18.))
-                        .flex()
-                        .items_center()
-                        .bg(theme::bar())
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
-                            v.dragging = true;
-                            v.seek_at(ev.position.x, cx);
-                        }))
-                        .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
-                            if v.dragging {
-                                if ev.pressed_button == Some(MouseButton::Left) {
-                                    v.seek_at(ev.position.x, cx);
-                                } else {
-                                    v.dragging = false;
-                                }
-                            }
-                        }))
-                        .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
-                        .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(theme::border())
-                                .child(canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
-                                .child(div().h_full().rounded_full().bg(theme::accent()).w(gpui::relative(progress))),
-                        ),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .flex()
-                        .items_center()
-                        .gap_0p5()
-                        .bg(theme::bar())
-                        .child(ctl("v-back", "« 10").on_click(cx.listener(|v, _, _, cx| v.skip(-10.0, cx))))
-                        .child(ctl("v-play", if self.playing { "❚❚" } else { "▶" }).text_sm().on_click(cx.listener(|v, _, _, cx| v.toggle(cx))))
-                        .child(ctl("v-fwd", "10 »").on_click(cx.listener(|v, _, _, cx| v.skip(10.0, cx))))
-                        .child(
-                            div()
-                                .pl_1()
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(theme::muted())
-                                .whitespace_nowrap()
-                                .child(format!("{} / {}", fmt_time(self.pos), self.dur.map(fmt_time).unwrap_or_else(|| "--:--".into()))),
-                        )
-                        .child(div().flex_1())
-                        .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child("空格 播放/暂停 · ← → 快退/快进 · ↑ ↓ 切换"))
-                        .child(div().w(px(8.)))
-                        .child(
-                            ctl("v-sr", match (self.sr_on, self.sr_state, &self.sr) {
-                                (_, _, Some(Err(_))) => "超分 不可用".to_string(),
-                                (false, _, _) => "超分 关".to_string(),
-                                (true, Some((i, o, _)), _) => format!("超分 {:.1}×", o.0 as f64 / i.0 as f64),
-                                (true, None, _) => "超分 开".to_string(),
-                            })
-                            .when(self.sr_state.is_some(), |d| d.text_color(theme::accent()))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::viewer::ToggleSuperRes), cx)),
-                        )
-                        .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.change_speed(0, cx))))
-                        .child(
-                            ctl("v-mute", if self.muted { "静音" } else { "声音" })
-                                .when(self.muted, |d| d.text_color(theme::accent()))
-                                .on_click(cx.listener(|v, _, _, cx| v.toggle_mute(cx))),
-                        ),
-                )
-            })
+            .children(controls)
     }
 }
 

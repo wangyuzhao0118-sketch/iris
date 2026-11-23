@@ -35,7 +35,7 @@ actions!(
     [
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
         SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
-        ExtendNext, ExtendUp, ExtendDown, CopyFiles, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
+        ExtendNext, ExtendUp, ExtendDown, CopyFiles, ToggleSidebar, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
         Reveal, ToggleInfo, ToggleSuperRes
     ]
 );
@@ -78,6 +78,10 @@ fn since_start() -> f64 {
 
 /// 信息面板宽度
 const INFO_W: f32 = 300.;
+/// 视频侧栏：宽度、每行高度；窗口比这个窄时自动收起
+const SIDE_W: f32 = 260.;
+const SIDE_ROW_H: f32 = 62.;
+const SIDE_MIN_WINDOW: f32 = 760.;
 /// 图片超分：缩放 / 平移停下这么久之后再算
 const SHARP_DELAY_MS: u64 = 150;
 
@@ -147,6 +151,16 @@ pub struct Viewer {
     trashing: bool,
     /// 下一帧把焦点还给网格（搜索框按回车 / Esc 之后）
     want_focus: bool,
+    /// 看视频时左边的视频列表：是否打开、滚动位置；全屏时鼠标移到左边缘临时滑出
+    show_sidebar: bool,
+    side_scroll: UniformListScrollHandle,
+    peek: bool,
+    /// 用 L 打开的不会因为鼠标离开而收回
+    peek_pinned: bool,
+    /// 上一帧的状态：是否全屏、侧栏怎么显示（调试用）
+    fullscreen: bool,
+    narrow: bool,
+    side_state: &'static str,
     error: Option<String>,
     mode: Mode,
     selected: usize,
@@ -242,6 +256,13 @@ impl Viewer {
             _taken_task: None,
             trashing: false,
             want_focus: false,
+            show_sidebar: p.sidebar,
+            side_scroll: UniformListScrollHandle::new(),
+            peek: false,
+            peek_pinned: false,
+            fullscreen: false,
+            narrow: false,
+            side_state: "无",
             error: None,
             mode: Mode::Grid,
             selected: 0,
@@ -296,8 +317,10 @@ impl Viewer {
         }
         let order: Vec<&str> = self.entries.iter().take(8).map(|e| e.name.as_str()).collect();
         format!(
-            "mode={:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            "mode={:?} 全屏={} 侧栏={} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
             self.mode,
+            self.fullscreen,
+            self.side_state,
             self.entries.len(),
             self.all.len(),
             self.sort.id(),
@@ -322,15 +345,48 @@ impl Viewer {
             Mode::Single => self.entries.get(self.selected).filter(|e| e.kind == Kind::Video).map(|e| e.path.clone()),
             Mode::Grid => None,
         };
+        // 切换时先放大显示缩略图，等第一帧出来再换成视频画面
+        let poster = want.as_deref().and_then(|p| self.thumb(p));
         self.video.update(cx, |v, cx| {
             if v.path() == want.as_deref() {
                 return;
             }
             match &want {
-                Some(p) => v.open(p, cx),
+                Some(p) => {
+                    v.open(p, cx);
+                    v.set_poster(poster, cx);
+                }
                 None => v.close(cx),
             }
         });
+    }
+
+    /// 当前列表里第 `i` 个文件是第几个视频
+    fn video_pos(&self, i: usize) -> Option<usize> {
+        (self.entries.get(i)?.kind == Kind::Video).then(|| self.entries[..i].iter().filter(|e| e.kind == Kind::Video).count())
+    }
+
+    /// 侧栏滚到正在播放的视频
+    fn scroll_side(&self) {
+        if let Some(pos) = self.video_pos(self.selected) {
+            self.side_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+        }
+    }
+
+    /// L：开关视频侧栏；全屏时是临时滑出 / 收回
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.fullscreen {
+            self.peek = !self.peek;
+            self.peek_pinned = self.peek;
+        } else {
+            self.show_sidebar = !self.show_sidebar;
+            self.save_prefs();
+            if self.show_sidebar && self.narrow {
+                self.show_notice("窗口太窄，视频列表已自动收起，把窗口拉宽一些就会出现", cx);
+            }
+        }
+        self.scroll_side();
+        cx.notify();
     }
 
     // ------------------------------------------------------------------ 打开
@@ -466,7 +522,7 @@ impl Viewer {
     }
 
     fn save_prefs(&self) {
-        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show });
+        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show, sidebar: self.show_sidebar });
     }
 
     /// 排序方式或筛选条件变了：用现有的文件重新排一遍
@@ -982,7 +1038,10 @@ impl Viewer {
         self.mode = mode;
         self.reset_view();
         match mode {
-            Mode::Single => self.ensure_big(cx),
+            Mode::Single => {
+                self.ensure_big(cx);
+                self.scroll_side();
+            }
             Mode::Grid => self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top),
         }
         self.sync_video(cx);
@@ -1014,6 +1073,7 @@ impl Viewer {
                 self.reset_view();
                 self.ensure_big(cx);
                 self.sync_video(cx);
+                self.scroll_side();
             }
         }
         if let Some(t) = self.flip_at.filter(|_| timing()) {
@@ -1040,6 +1100,20 @@ impl Viewer {
         if self.mode == Mode::Grid {
             self.marked.clear();
             self.anchor = None;
+        }
+        // 看视频时只在视频之间切换，跳过图片
+        if self.mode == Mode::Single && self.current_is_video() {
+            let dir = delta.signum();
+            let mut i = self.selected as isize + dir;
+            while (0..n).contains(&i) && self.entries[i as usize].kind != Kind::Video {
+                i += dir;
+            }
+            if (0..n).contains(&i) {
+                self.select(i as usize, cx);
+            } else {
+                self.show_notice(if dir < 0 { "已经是第一个视频" } else { "已经是最后一个视频" }, cx);
+            }
+            return;
         }
         let i = (self.selected as isize + delta).clamp(0, n - 1);
         self.select(i as usize, cx);
@@ -1478,11 +1552,17 @@ impl Viewer {
     fn on_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
         self.step(self.row_step(), cx);
     }
+    /// Home / End；看视频时是第一个 / 最后一个视频
     fn on_first(&mut self, _: &First, _: &mut Window, cx: &mut Context<Self>) {
-        self.select(0, cx);
+        let video = self.mode == Mode::Single && self.current_is_video();
+        let i = if video { self.entries.iter().position(|e| e.kind == Kind::Video) } else { Some(0) };
+        self.select(i.unwrap_or(0), cx);
     }
     fn on_last(&mut self, _: &Last, _: &mut Window, cx: &mut Context<Self>) {
-        self.select(self.entries.len().saturating_sub(1), cx);
+        let video = self.mode == Mode::Single && self.current_is_video();
+        let last = self.entries.len().saturating_sub(1);
+        let i = if video { self.entries.iter().rposition(|e| e.kind == Kind::Video) } else { Some(last) };
+        self.select(i.unwrap_or(last), cx);
     }
     fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
         if !self.entries.is_empty() {
@@ -1820,6 +1900,147 @@ impl Viewer {
         }
     }
 
+    /// 看视频时左边的视频列表：缩略图、文件名、时长，正在播放的高亮，点一下切换
+    fn video_list(&mut self, overlay: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let vids: Vec<usize> = self.entries.iter().enumerate().filter(|(_, e)| e.kind == Kind::Video).map(|(i, _)| i).collect();
+        let pos = self.video_pos(self.selected).map(|p| p + 1).unwrap_or(0);
+        let count = vids.len();
+        let header = div()
+            .h(px(32.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .px_3()
+            .gap_2()
+            .text_xs()
+            .border_b_1()
+            .border_color(theme::border())
+            .child(div().text_color(theme::text()).child("视频"))
+            .child(div().text_color(theme::faint()).child(format!("{pos} / {count}")))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("side-close")
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(theme::faint())
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                    .child("收起 L")
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_sidebar(cx))),
+            );
+        let list = uniform_list(
+            "video-list",
+            vids.len(),
+            cx.processor(move |v, range: Range<usize>, _, cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                for k in range {
+                    let i = vids[k];
+                    let p = v.entries[i].path.clone();
+                    v.request_thumb(&p);
+                    rows.push(v.video_row(i, cx));
+                }
+                v.pump_thumbs(cx);
+                rows
+            }),
+        )
+        .track_scroll(self.side_scroll.clone())
+        .flex_1();
+        div()
+            .id("video-side")
+            .w(px(SIDE_W))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::bar())
+            .border_r_1()
+            .border_color(theme::border())
+            .when(overlay, |d| d.absolute().left_0().top_0().bottom_0().shadow_lg())
+            // 列表里的点击不要传到下面的画面（单击画面是暂停）
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(list)
+    }
+
+    fn video_row(&self, i: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let e = &self.entries[i];
+        let current = i == self.selected;
+        let (thumb, dur) = match self.thumbs.get(&e.path) {
+            Some(Thumb::Ready { img, dur, .. }) => (Some(img.clone()), *dur),
+            _ => (None, None),
+        };
+        let unsupported = player::is_unsupported(&e.name);
+        let sub = if unsupported { "格式暂不支持".to_string() } else if current { "正在播放".to_string() } else { fmt_bytes(e.size) };
+        div()
+            .id(("video-row", i))
+            .w_full()
+            .overflow_hidden()
+            .h(px(SIDE_ROW_H))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .border_l_2()
+            .border_color(if current { theme::accent() } else { gpui::transparent_black() })
+            .when(current, |d| d.bg(theme::selected()))
+            .when(!current, |d| d.hover(|s| s.bg(theme::hover())))
+            .child(
+                div()
+                    .w(px(84.))
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .relative()
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(theme::card())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match thumb {
+                        Some(t) => img(t).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                        None => div().text_xs().text_color(theme::faint()).child("▶").into_any_element(),
+                    })
+                    .when_some(dur, |d, s| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(3.))
+                                .bottom(px(3.))
+                                .px(px(3.))
+                                .rounded(px(3.))
+                                .bg(gpui::black().opacity(0.65))
+                                .text_size(px(10.))
+                                .text_color(gpui::white())
+                                .child(fmt_time(s)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(if current { theme::text() } else { theme::muted() })
+                            .child(e.name.clone()),
+                    )
+                    .child(div().text_size(px(10.)).text_color(if current { theme::accent() } else { theme::faint() }).child(sub)),
+            )
+            .on_click(cx.listener(move |v, _, window, cx| {
+                window.focus(&v.focus);
+                v.select(i, cx);
+            }))
+    }
+
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
@@ -1869,7 +2090,28 @@ impl Render for Viewer {
         let searching = self.search.focus_handle(cx).is_focused(window);
         let vp = window.viewport_size();
         let panel_w = if self.show_info { px(INFO_W) } else { px(0.) };
-        let stage = size((vp.width - panel_w).max(px(1.)), (vp.height - px(BAR_H)).max(px(1.)));
+        // 全屏看单张 / 视频时不要顶栏；看视频时左边是视频列表（全屏时鼠标移到左边缘才滑出）
+        let fs = window.is_fullscreen();
+        if fs != self.fullscreen {
+            self.fullscreen = fs;
+            self.peek = false;
+            self.peek_pinned = false;
+        }
+        let video_mode = self.mode == Mode::Single && self.current_is_video();
+        let hide_bar = fs && self.mode == Mode::Single;
+        let narrow = vp.width < px(SIDE_MIN_WINDOW);
+        self.narrow = narrow;
+        let side_docked = video_mode && self.show_sidebar && !fs && !narrow;
+        let side_peek = video_mode && fs && self.peek;
+        self.side_state = match () {
+            _ if side_docked => "列表",
+            _ if side_peek => "滑出",
+            _ if video_mode && self.show_sidebar && !fs && narrow => "窄",
+            _ => "无",
+        };
+        let side_w = if side_docked { px(SIDE_W) } else { px(0.) };
+        let bar_h = if hide_bar { px(0.) } else { px(BAR_H) };
+        let stage = size((vp.width - panel_w - side_w).max(px(1.)), (vp.height - bar_h).max(px(1.)));
         if self.show_info {
             self.request_info(cx);
         }
@@ -1979,6 +2221,22 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ExtendUp, _, cx| v.extend(-(v.cols as isize), cx)))
             .on_action(cx.listener(|v, _: &ExtendDown, _, cx| v.extend(v.cols as isize, cx)))
             .on_action(cx.listener(|v, _: &CopyFiles, _, cx| v.copy_selected(cx)))
+            .on_action(cx.listener(|v, _: &ToggleSidebar, _, cx| v.toggle_sidebar(cx)))
+            // 全屏看视频时，鼠标碰到左边缘滑出视频列表，离开列表后收回
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                if !v.fullscreen || v.mode != Mode::Single || !v.current_is_video() {
+                    return;
+                }
+                let x = f32::from(ev.position.x);
+                if !v.peek && x < 4. {
+                    v.peek = true;
+                    v.scroll_side();
+                    cx.notify();
+                } else if v.peek && !v.peek_pinned && x > SIDE_W + 40. {
+                    v.peek = false;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_up))
@@ -1999,8 +2257,19 @@ impl Render for Viewer {
                 }
             }))
             .relative()
-            .child(self.bar(cx))
-            .child(div().flex_1().min_h_0().flex().flex_row().child(div().flex_1().min_w_0().flex().flex_col().child(body)).when(self.show_info, |d| d.child(self.info_panel(cx))))
+            .when(!hide_bar, |d| d.child(self.bar(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .relative()
+                    .when(side_docked, |d| d.child(self.video_list(false, cx)))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(body))
+                    .when(self.show_info, |d| d.child(self.info_panel(cx)))
+                    .when(side_peek, |d| d.child(self.video_list(true, cx))),
+            )
             .children(self.notice_view())
     }
 }

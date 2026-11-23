@@ -1,4 +1,4 @@
-//! 记住排序方式和显示的类型，下次打开还是一样。
+//! 记住排序方式、显示的类型和视频侧栏开关，下次打开还是一样。
 //!
 //! 存在 `~/Library/Application Support/Lumen/prefs.txt`，每行 `名字=值`。
 use std::path::PathBuf;
@@ -10,11 +10,13 @@ pub struct Prefs {
     pub sort: SortKey,
     pub reverse: bool,
     pub show: Show,
+    /// 看视频时左边的视频列表
+    pub sidebar: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sort: SortKey::Name, reverse: false, show: Show::All }
+        Prefs { sort: SortKey::Name, reverse: false, show: Show::All, sidebar: true }
     }
 }
 
@@ -32,6 +34,7 @@ fn parse(text: &str) -> Prefs {
             "sort" => p.sort = SortKey::from_id(v).unwrap_or(p.sort),
             "reverse" => p.reverse = v == "1",
             "show" => p.show = Show::from_id(v).unwrap_or(p.show),
+            "sidebar" => p.sidebar = v != "0",
             _ => {}
         }
     }
@@ -39,7 +42,7 @@ fn parse(text: &str) -> Prefs {
 }
 
 fn render(p: &Prefs) -> String {
-    format!("sort={}\nreverse={}\nshow={}\n", p.sort.id(), p.reverse as u8, p.show.id())
+    format!("sort={}\nreverse={}\nshow={}\nsidebar={}\n", p.sort.id(), p.reverse as u8, p.show.id(), p.sidebar as u8)
 }
 
 pub fn load() -> Prefs {
@@ -63,7 +66,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let p = Prefs { sort: SortKey::Taken, reverse: true, show: Show::Videos };
+        let p = Prefs { sort: SortKey::Taken, reverse: true, show: Show::Videos, sidebar: false };
         assert_eq!(parse(&render(&p)), p);
         assert_eq!(parse("sort=什么\nshow=images\n乱写"), Prefs { show: Show::Images, ..Prefs::default() });
         assert_eq!(parse(""), Prefs::default());
