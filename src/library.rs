@@ -122,6 +122,36 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// Finder「打开方式」/ 拖到 Dock 图标时系统给的是 `file:///…` 地址，转回本地路径
+pub fn path_from_url(url: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let raw = rest.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            let hex = std::str::from_utf8(&raw[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(b) = hex {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    if out.first() != Some(&b'/') {
+        return None;
+    }
+    // 文件夹地址末尾带 /
+    if out.len() > 1 && out.last() == Some(&b'/') {
+        out.pop();
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
 /// 根据打开的路径决定文件夹和初始选中的文件
 pub fn resolve(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let path = std::fs::canonicalize(path).ok()?;
@@ -149,6 +179,15 @@ pub fn fmt_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls() {
+        assert_eq!(path_from_url("file:///Users/a/Pictures/"), Some(PathBuf::from("/Users/a/Pictures")));
+        assert_eq!(path_from_url("file:///tmp/%E7%85%A7%E7%89%87%20a.jpg"), Some(PathBuf::from("/tmp/照片 a.jpg")));
+        assert_eq!(path_from_url("file://localhost/tmp/x%2"), Some(PathBuf::from("/tmp/x%2")));
+        assert_eq!(path_from_url("file:///"), Some(PathBuf::from("/")));
+        assert_eq!(path_from_url("https://example.com/a.jpg"), None);
+    }
 
     #[test]
     fn natural() {

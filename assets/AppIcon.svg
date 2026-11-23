@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="14"/></filter>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34322f"/>
+      <stop offset="1" stop-color="#161615"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2b38f"/>
+      <stop offset="1" stop-color="#d97757"/>
+    </linearGradient>
+    <linearGradient id="hill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a2a22"/>
+      <stop offset="1" stop-color="#1f1a17"/>
+    </linearGradient>
+    <clipPath id="photo"><rect x="232" y="262" width="560" height="440" rx="44"/></clipPath>
+  </defs>
+  <path d="M285 100H739C841 100 924 183 924 285V739C924 841 841 924 739 924H285C183 924 100 841 100 739V285C100 183 183 100 285 100Z" fill="#000" opacity="0.28" transform="translate(0 14)" filter="url(#sh)"/>
+  <path d="M285 100H739C841 100 924 183 924 285V739C924 841 841 924 739 924H285C183 924 100 841 100 739V285C100 183 183 100 285 100Z" fill="url(#bg)"/>
+  <path d="M285 100H739C841 100 924 183 924 285V739C924 841 841 924 739 924H285C183 924 100 841 100 739V285C100 183 183 100 285 100Z" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="4"/>
+  <!-- 后面一张照片，略微倾斜 -->
+  <rect x="232" y="262" width="560" height="440" rx="44" fill="#4a4743" transform="rotate(-8 512 482)"/>
+  <!-- 前面的照片：落日和山 -->
+  <g clip-path="url(#photo)">
+    <rect x="232" y="262" width="560" height="440" fill="url(#sky)"/>
+    <circle cx="600" cy="420" r="70" fill="#fff4e8" opacity="0.92"/>
+    <path d="M232 702 L232 560 L380 430 L500 540 L590 470 L792 640 L792 702 Z" fill="url(#hill)"/>
+  </g>
+  <rect x="232" y="262" width="560" height="440" rx="44" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="6"/>
+  <!-- 播放标记 -->
+  <circle cx="742" cy="742" r="118" fill="#141413"/>
+  <circle cx="742" cy="742" r="104" fill="#ffffff"/>
+  <path d="M712 686 L712 798 L808 742 Z" fill="#141413"/>
+</svg>

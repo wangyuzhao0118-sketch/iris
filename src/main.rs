@@ -3,9 +3,11 @@
 //! 用法：`lumen [文件夹或文件]`
 //! 调试：`lumen --selftest-decode 路径…` 只解码并打印耗时，不打开窗口；
 //! `lumen --selftest-video 路径` 取缩略图并播放 3 秒。
+mod anim;
 mod imageio;
 mod library;
 mod player;
+mod thumbcache;
 mod resume;
 mod theme;
 mod viewer;
@@ -28,12 +30,18 @@ fn selftest_decode(paths: &[String]) {
         let t = Instant::now();
         let thumb = imageio::decode(&path, 384, false);
         let t_thumb = t.elapsed();
+        // 缩略图走磁盘缓存再读一次，对比耗时
+        let t_cache = thumb.as_ref().ok().and_then(|th| {
+            thumbcache::store(&path, 384, th.frames[0].buffer(), None);
+            let t = Instant::now();
+            thumbcache::load(&path, 384).map(|_| t.elapsed())
+        });
         let t = Instant::now();
         let screen = imageio::decode(&path, 3840, true);
         let t_screen = t.elapsed();
         match (info, thumb, screen) {
             (Ok(i), Ok(th), Ok(sc)) => println!(
-                "{p}\n  原图 {}×{} {} 帧（{t_info:.1?}）\n  缩略图 {}×{}（{t_thumb:.1?}）\n  屏幕尺寸 {}×{} {} 帧（{t_screen:.1?}）",
+                "{p}\n  原图 {}×{} {} 帧（{t_info:.1?}）\n  缩略图 {}×{}（{t_thumb:.1?}，缓存 {t_cache:.1?}）\n  屏幕尺寸 {}×{} {} 帧（{t_screen:.1?}）",
                 i.width,
                 i.height,
                 i.frames,
@@ -86,9 +94,24 @@ fn main() {
     }
     let debug_actions = args.iter().position(|a| a == "--debug-actions").and_then(|i| args.get(i + 1)).cloned();
     let open: Option<PathBuf> =
-        args.iter().enumerate().find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--debug-actions")).map(|(_, a)| PathBuf::from(a));
+        args.iter().enumerate().find(|(i, a)| !a.starts_with('-') && (*i == 0 || args[i - 1] != "--debug-actions")).map(|(_, a)| PathBuf::from(a));
 
-    Application::new().run(move |cx: &mut App| {
+    // 启动几秒后在后台检查缩略图缓存大小，超了就删掉最久没用的
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let (total, removed) = thumbcache::trim();
+        if removed > 0 {
+            eprintln!("缩略图缓存 {}，清理了 {removed} 个文件", library::fmt_bytes(total));
+        }
+    });
+
+    // Finder「打开方式」、拖到 Dock 图标：系统发来 file:// 地址，转交给窗口
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let app = Application::new();
+    app.on_open_urls(move |urls| {
+        let _ = url_tx.unbounded_send(urls);
+    });
+    app.run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-o", Open, None),
@@ -190,6 +213,22 @@ fn main() {
                 },
             )
             .unwrap();
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while let Some(urls) = url_rx.next().await {
+                // 选了多个文件时打开第一个所在的文件夹并选中它
+                let Some(path) = urls.iter().find_map(|u| library::path_from_url(u)) else { continue };
+                eprintln!("open-url: {}", path.display());
+                window
+                    .update(cx, |v, window, cx| {
+                        v.open_path(&path, cx);
+                        window.activate_window();
+                        cx.activate(true);
+                    })
+                    .ok();
+            }
+        })
+        .detach();
         // 调试：--debug-actions next,enter,zoom-actual,… 每隔 0.8 秒执行一个动作，方便截图检查各个状态
         if let Some(list) = debug_actions.clone() {
             cx.spawn(async move |cx| {

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use core_foundation::base::{CFRelease, CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
@@ -32,6 +33,11 @@ struct CGRect {
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     fn CGImageSourceCreateWithURL(url: CFURLRef, options: CFDictionaryRef) -> CGImageSourceRef;
+    fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+    fn CGImageDestinationCreateWithData(data: *mut c_void, uti: CFStringRef, count: usize, options: CFDictionaryRef) -> *const c_void;
+    fn CGImageDestinationAddImage(dest: *const c_void, img: CGImageRef, props: CFDictionaryRef);
+    fn CGImageDestinationFinalize(dest: *const c_void) -> bool;
+    static kCGImageDestinationLossyCompressionQuality: CFStringRef;
     fn CGImageSourceGetCount(src: CGImageSourceRef) -> usize;
     fn CGImageSourceCopyPropertiesAtIndex(src: CGImageSourceRef, index: usize, options: CFDictionaryRef) -> CFDictionaryRef;
     fn CGImageSourceCreateThumbnailAtIndex(src: CGImageSourceRef, index: usize, options: CFDictionaryRef) -> CGImageRef;
@@ -65,9 +71,38 @@ unsafe extern "C" {
     fn CGContextSetInterpolationQuality(ctx: CGContextRef, quality: i32);
     fn CGContextDrawImage(ctx: CGContextRef, rect: CGRect, img: CGImageRef);
     fn CGContextRelease(ctx: CGContextRef);
+    fn CGDataProviderCreateWithData(
+        info: *mut c_void,
+        data: *const c_void,
+        size: usize,
+        release: Option<extern "C" fn(*mut c_void, *const c_void, usize)>,
+    ) -> *const c_void;
+    fn CGDataProviderRelease(provider: *const c_void);
+    #[allow(clippy::too_many_arguments)]
+    fn CGImageCreate(
+        w: usize,
+        h: usize,
+        bpc: usize,
+        bpp: usize,
+        bpr: usize,
+        cs: CGColorSpaceRef,
+        info: u32,
+        provider: *const c_void,
+        decode: *const f64,
+        interpolate: bool,
+        intent: i32,
+    ) -> CGImageRef;
     static kCGColorSpaceSRGB: CFStringRef;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataCreateMutable(alloc: *const c_void, capacity: isize) -> *mut c_void;
+}
+
+/// 非预乘 alpha 在最前 + 32 位小端（B G R A），以及忽略 alpha 的版本
+const BITMAP_BGRA_STRAIGHT: u32 = 4 | (2 << 12);
+const BITMAP_BGRX: u32 = 6 | (2 << 12);
 /// 预乘 alpha 放在最前 + 32 位小端：内存里的字节顺序就是 B G R A
 const BITMAP_BGRA_PREMUL: u32 = 2 | (2 << 12);
 const INTERPOLATION_HIGH: i32 = 3;
@@ -123,6 +158,16 @@ impl Source {
         let src = unsafe { CGImageSourceCreateWithURL(url.as_concrete_TypeRef(), opts.as_concrete_TypeRef()) };
         if src.is_null() {
             return Err("无法读取文件".into());
+        }
+        Ok(Source(src))
+    }
+
+    /// 从内存里的图片数据打开（磁盘缩略图缓存用）
+    fn from_data(bytes: &[u8]) -> Result<Source, String> {
+        let data = CFData::from_buffer(bytes);
+        let src = unsafe { CGImageSourceCreateWithData(data.as_concrete_TypeRef(), std::ptr::null()) };
+        if src.is_null() {
+            return Err("数据无效".into());
         }
         Ok(Source(src))
     }
@@ -187,7 +232,10 @@ fn normalize_delay(secs: f64) -> u32 {
 
 /// 读取尺寸和帧数，不解码像素
 pub fn info(path: &Path) -> Result<Info, String> {
-    let src = Source::open(path)?;
+    info_of(&Source::open(path)?)
+}
+
+fn info_of(src: &Source) -> Result<Info, String> {
     let props = src.props(0).ok_or("不是图片，或格式不支持")?;
     let w = num(&props, unsafe { kCGImagePropertyPixelWidth }).unwrap_or(0.0) as u32;
     let h = num(&props, unsafe { kCGImagePropertyPixelHeight }).unwrap_or(0.0) as u32;
@@ -199,12 +247,20 @@ pub fn info(path: &Path) -> Result<Info, String> {
 
 /// 解码图片：最长边不超过 `max_px`（不放大）；`animate` 为 true 时动图解出所有帧
 pub fn decode(path: &Path, max_px: u32, animate: bool) -> Result<Decoded, String> {
-    let src = Source::open(path)?;
+    decode_source(&Source::open(path)?, max_px, animate)
+}
+
+/// 从内存里的图片数据解码（单帧）
+pub fn decode_data(bytes: &[u8], max_px: u32) -> Result<Decoded, String> {
+    decode_source(&Source::from_data(bytes)?, max_px, false)
+}
+
+fn decode_source(src: &Source, max_px: u32, animate: bool) -> Result<Decoded, String> {
     let count = src.count();
     if count == 0 {
         return Err("不是图片，或格式不支持".into());
     }
-    let inf = info(path)?;
+    let inf = info_of(src)?;
     let long = inf.width.max(inf.height).max(1);
     let first_props = src.props(0);
     let animated = animate && count > 1 && first_props.as_ref().and_then(frame_delay).is_some();
@@ -226,6 +282,41 @@ pub fn decode(path: &Path, max_px: u32, animate: bool) -> Result<Decoded, String
         frames.push(Frame::new(buf));
     }
     Ok(Decoded { frames, orig_w: inf.width, orig_h: inf.height })
+}
+
+/// 把 BGRA（非预乘）像素编码成图片文件数据：不透明的用 JPEG（小），有透明的用 PNG
+pub fn encode(img: &RgbaImage) -> Option<Vec<u8>> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let raw = img.as_raw();
+    let opaque = raw.chunks_exact(4).all(|p| p[3] == 255);
+    unsafe {
+        let provider = CGDataProviderCreateWithData(std::ptr::null_mut(), raw.as_ptr() as *const c_void, raw.len(), None);
+        let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        // alpha 在最前 + 32 位小端 = 内存里 B G R A；非预乘
+        let info = if opaque { BITMAP_BGRX } else { BITMAP_BGRA_STRAIGHT };
+        let cg = CGImageCreate(w, h, 8, 32, w * 4, cs, info, provider, std::ptr::null(), false, 0);
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        if cg.is_null() {
+            return None;
+        }
+        let out = CFDataCreateMutable(std::ptr::null(), 0);
+        let uti = CFString::new(if opaque { "public.jpeg" } else { "public.png" });
+        let dest = CGImageDestinationCreateWithData(out, uti.as_concrete_TypeRef(), 1, std::ptr::null());
+        let mut ok = false;
+        if !dest.is_null() {
+            let props: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[(
+                key(kCGImageDestinationLossyCompressionQuality),
+                CFNumber::from(0.82f64).as_CFType(),
+            )]);
+            CGImageDestinationAddImage(dest, cg, props.as_concrete_TypeRef());
+            ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest);
+        }
+        CGImageRelease(cg);
+        let data = CFData::wrap_under_create_rule(out as CFDataRef);
+        ok.then(|| data.bytes().to_vec())
+    }
 }
 
 /// 把 CGImage 画进 sRGB 的 BGRA 缓冲区，再去掉预乘（gpui 用的是非预乘 alpha）

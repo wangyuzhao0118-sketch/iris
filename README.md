@@ -4,6 +4,8 @@
 
 视频会记住播放位置（存在 `~/Library/Application Support/Lumen/positions.txt`），下次打开从那里继续。暂不支持 mkv / webm / avi 等 macOS 自带解码器不认的格式。
 
+缩略图缓存在 `~/Library/Caches/Lumen/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
+
 ## 运行
 
 ```bash
@@ -11,6 +13,14 @@ cargo run --release -- ~/Pictures
 ```
 
 也可以不带参数启动，再把文件夹拖进窗口，或按 ⌘O 选择。
+
+## 打包成 App
+
+```bash
+./bundle.sh
+```
+
+生成 `target/Lumen.app`，可以拖进「应用程序」。装好后在 Finder 里对图片、视频或文件夹点右键 →「打开方式」就能看到 Lumen，也可以直接拖到 Dock 图标上打开。图标源文件是 `assets/AppIcon.svg`，改完运行 `tools/make-icon.sh assets/AppIcon.svg` 重新生成 `AppIcon.icns`。
 
 ## 快捷键
 
@@ -44,10 +54,12 @@ cargo run --release -- --selftest-decode a.jpg b.heic
 cargo run --release -- --selftest-video a.mp4
 # 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
+# 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
+LUMEN_SLOW_ANIM=8 LUMEN_CACHE_DIR=/tmp/lumen-cache cargo run --release -- ~/Pictures
 ```
 
 ## 进度
 
 - [x] M1：打开文件夹、缩略图网格、单张看图（缩放、平移、切换、预加载、GIF 动图）
 - [x] M2：视频播放（移植 prj22 的 AVPlayer + Metal 播放器）、竖拍视频转正、视频缩略图和时长、记住播放位置
-- [ ] M3：磁盘缩略图缓存、过渡动画、Finder「打开方式」、打包 .app
+- [x] M3：磁盘缩略图缓存、过渡动画（缩略图淡入、进入单张放大、切换时滑动交叉淡化）、Finder「打开方式」和拖到 Dock、图标和 bundle.sh

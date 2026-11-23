@@ -9,17 +9,20 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
-    App, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    App, Bounds, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     PathPromptOptions, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Size, Task,
     UniformListScrollHandle, Window, WindowControlArea, actions, div, img, point, prelude::*, px, size, uniform_list,
 };
 
+use crate::anim;
 use crate::imageio;
 use crate::library::{self, Entry, Kind, SortKey, fmt_bytes};
 use crate::player::{self, VideoView, fmt_time};
 use crate::theme;
+use crate::thumbcache;
 
 actions!(
     lumen,
@@ -63,8 +66,8 @@ pub enum Mode {
 enum Thumb {
     Queued,
     Loading,
-    /// `dur`：视频的时长
-    Ready { img: Arc<RenderImage>, used: u64, dur: Option<f64> },
+    /// `dur`：视频的时长；`at`：加载完成的时刻（淡入用）
+    Ready { img: Arc<RenderImage>, used: u64, dur: Option<f64>, at: Instant },
     Failed,
 }
 
@@ -103,6 +106,12 @@ pub struct Viewer {
     scale_factor: f32,
     title: String,
     video: Entity<VideoView>,
+    /// 过渡动画：进入单张 / 回到网格的时刻
+    mode_at: Instant,
+    /// 切换图片：开始时刻、方向（+1 下一张，-1 上一张）、上一张图和它的位置（交叉淡化用）
+    switch_at: Instant,
+    switch_dir: f32,
+    prev_img: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     _scan: Option<Task<()>>,
 }
 
@@ -138,6 +147,10 @@ impl Viewer {
             scale_factor: 2.0,
             title: String::new(),
             video: cx.new(VideoView::new),
+            mode_at: anim::done(),
+            switch_at: anim::done(),
+            switch_dir: 1.0,
+            prev_img: None,
             _scan: None,
         }
     }
@@ -146,7 +159,8 @@ impl Viewer {
     pub fn debug_state(&self, cx: &App) -> String {
         let name = self.entries.get(self.selected).map(|e| e.name.as_str()).unwrap_or("-");
         let v = self.video.read(cx);
-        format!("mode={:?} selected={} {name} zoom={:?} video={}", self.mode, self.selected, self.zoom, v.debug_state())
+        let ready = self.thumbs.values().filter(|t| matches!(t, Thumb::Ready { .. })).count();
+        format!("mode={:?} selected={} {name} zoom={:?} thumbs={ready} video={}", self.mode, self.selected, self.zoom, v.debug_state())
     }
 
     fn current_is_video(&self) -> bool {
@@ -269,6 +283,10 @@ impl Viewer {
     // ------------------------------------------------------------------ 选择和切换
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if mode != self.mode {
+            self.mode_at = Instant::now();
+            self.prev_img = None;
+        }
         self.mode = mode;
         self.reset_view();
         match mode {
@@ -287,6 +305,13 @@ impl Viewer {
         if i == self.selected {
             return;
         }
+        if self.mode == Mode::Single {
+            // 相邻的图才做交叉淡化；跳得远（Home / End）直接切
+            let near = i.abs_diff(self.selected) <= PRELOAD;
+            self.prev_img = self.shown_image().filter(|_| near);
+            self.switch_dir = if i > self.selected { 1.0 } else { -1.0 };
+            self.switch_at = Instant::now();
+        }
         self.selected = i;
         match self.mode {
             Mode::Grid => self.grid_scroll.scroll_to_item(i / self.cols.max(1), ScrollStrategy::Top),
@@ -297,6 +322,15 @@ impl Viewer {
             }
         }
         cx.notify();
+    }
+
+    /// 单张视图里当前画在屏幕上的图和位置
+    fn shown_image(&self) -> Option<(Arc<RenderImage>, Bounds<Pixels>)> {
+        let e = self.entries.get(self.selected)?;
+        let Some(Big::Ready { img, orig, .. }) = self.big.get(&e.path) else { return None };
+        let d = self.display_size(*orig);
+        let origin = point((self.stage.width - d.width) / 2. + self.pan.x, (self.stage.height - d.height) / 2. + self.pan.y);
+        Some((img.clone(), Bounds { origin, size: d }))
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -353,11 +387,21 @@ impl Viewer {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        if is_video {
+                        // 先查磁盘缓存，没有再解码，解码完写回缓存
+                        if let Some((img, dur)) = thumbcache::load(&p, THUMB_PX) {
+                            return Ok((vec![image::Frame::new(img)], dur));
+                        }
+                        let res = if is_video {
                             player::thumbnail(&p, THUMB_PX).map(|(f, d)| (vec![f], d))
                         } else {
                             imageio::decode(&p, THUMB_PX, false).map(|d| (d.frames, None))
+                        };
+                        if let Ok((frames, dur)) = &res {
+                            if let Some(f) = frames.first() {
+                                thumbcache::store(&p, THUMB_PX, f.buffer(), *dur);
+                            }
                         }
+                        res
                     })
                     .await;
                 this.update(cx, |v, cx| {
@@ -367,7 +411,7 @@ impl Viewer {
                     v.thumb_jobs -= 1;
                     v.tick += 1;
                     let t = match res {
-                        Ok((frames, dur)) => Thumb::Ready { img: Arc::new(RenderImage::new(frames)), used: v.tick, dur },
+                        Ok((frames, dur)) => Thumb::Ready { img: Arc::new(RenderImage::new(frames)), used: v.tick, dur, at: Instant::now() },
                         Err(_) => Thumb::Failed,
                     };
                     v.thumbs.insert(path, t);
@@ -722,8 +766,9 @@ impl Viewer {
         uniform_list(
             "grid",
             rows,
-            cx.processor(move |v, range: Range<usize>, _window, cx| {
+            cx.processor(move |v, range: Range<usize>, window, cx| {
                 let mut out = Vec::with_capacity(range.len());
+                let range_start = range.start;
                 for row in range {
                     let start = row * cols;
                     let end = (start + cols).min(v.entries.len());
@@ -736,6 +781,14 @@ impl Viewer {
                     out.push(r);
                 }
                 v.pump_thumbs(cx);
+                // 还有缩略图在淡入就继续画下一帧
+                let fading = out.len() > 0
+                    && v.entries[(range_start * cols).min(v.entries.len())..((range_start + out.len()) * cols).min(v.entries.len())]
+                        .iter()
+                        .any(|e| matches!(v.thumbs.get(&e.path), Some(Thumb::Ready { at, .. }) if anim::progress(*at, anim::thumb()) < 1.0));
+                if fading {
+                    window.request_animation_frame();
+                }
                 out
             }),
         )
@@ -751,6 +804,10 @@ impl Viewer {
         let dur = match self.thumbs.get(&e.path) {
             Some(Thumb::Ready { dur, .. }) => *dur,
             _ => None,
+        };
+        let fade = match self.thumbs.get(&e.path) {
+            Some(Thumb::Ready { at, .. }) => anim::ease_out(anim::progress(*at, anim::thumb())),
+            _ => 1.0,
         };
         let pic = match self.thumb(&e.path) {
             Some(t) => {
@@ -815,7 +872,7 @@ impl Viewer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(pic)
+                    .child(div().size_full().flex().items_center().justify_center().opacity(fade).child(pic))
                     .children(overlay),
             )
             .child(
@@ -856,22 +913,45 @@ impl Viewer {
         if e.kind == Kind::Video {
             return stage.child(self.video.clone());
         }
-        let (sw, sh) = (self.stage.width, self.stage.height);
+        // 切换图片：上一张往反方向滑出并淡出，新的一张滑入并淡入
+        let t = anim::ease_out(anim::progress(self.switch_at, anim::switch()));
+        let slide = px(28.) * self.switch_dir;
+        let stage = match (&self.prev_img, t < 1.0) {
+            (Some((image, b)), true) => stage.child(
+                img(image.clone()).absolute().left(b.origin.x - slide * t).top(b.origin.y).w(b.size.width).h(b.size.height).opacity(1. - t),
+            ),
+            _ => stage,
+        };
+        let (enter_x, enter_op) = if self.prev_img.is_some() && t < 1.0 { (slide * (1. - t), t) } else { (px(0.), 1.) };
         match self.big.get(&e.path) {
-            Some(Big::Ready { img: image, orig, .. }) => {
-                let d = self.display_size(*orig);
-                let left = (sw - d.width) / 2. + self.pan.x;
-                let top = (sh - d.height) / 2. + self.pan.y;
+            Some(Big::Ready { .. }) => {
+                let (image, mut b) = self.shown_image().expect("图已就绪");
+                // 刚进入单张：从 94% 大小放大到 100%
+                let grow = 0.94 + 0.06 * anim::ease_out(anim::progress(self.mode_at, anim::enter()));
+                if grow < 1.0 {
+                    let c = b.center();
+                    b.size = size(b.size.width * grow, b.size.height * grow);
+                    b.origin = point(c.x - b.size.width / 2., c.y - b.size.height / 2.);
+                }
                 let zoomed = self.zoom.is_some();
                 stage
                     .when(zoomed, |s| s.cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
                     // 带 id 才会播放动图（gpui 按 id 记住当前帧）
-                    .child(img(image.clone()).id(("big", self.selected)).absolute().left(left).top(top).w(d.width).h(d.height))
+                    .child(
+                        img(image)
+                            .id(("big", self.selected))
+                            .absolute()
+                            .left(b.origin.x + enter_x)
+                            .top(b.origin.y)
+                            .w(b.size.width)
+                            .h(b.size.height)
+                            .opacity(enter_op),
+                    )
             }
             Some(Big::Failed(err)) => stage.child(center(format!("无法显示：{err}")).text_color(theme::bad())),
             _ => match self.thumb(&e.path) {
                 // 大图还没解出来：先把缩略图放大顶上
-                Some(t) => stage.child(div().size_full().p_4().child(img(t).size_full().object_fit(ObjectFit::Contain).opacity(0.6))),
+                Some(th) => stage.child(div().absolute().size_full().p_4().child(img(th).size_full().object_fit(ObjectFit::Contain).opacity(0.6 * enter_op))),
                 None => stage.child(center("正在解码…".into())),
             },
         }
@@ -926,14 +1006,22 @@ impl Render for Viewer {
             window.set_window_title(&title);
             self.title = title;
         }
+        // 进入单张：从略小的尺寸放大并淡入；回到网格：网格淡入
+        let k = anim::ease_out(anim::progress(self.mode_at, anim::enter()));
+        let switching = anim::progress(self.switch_at, anim::switch()) < 1.0;
+        if k < 1.0 || switching {
+            window.request_animation_frame();
+        } else if self.prev_img.is_some() {
+            self.prev_img = None;
+        }
         let body = if self.dir.is_none() || (self.entries.is_empty() && self.error.is_some()) {
             self.empty(cx).into_any_element()
         } else if self.entries.is_empty() {
             div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child("这个文件夹里没有图片或视频").into_any_element()
         } else {
             match self.mode {
-                Mode::Grid => self.grid(cx).into_any_element(),
-                Mode::Single => self.single(cx).into_any_element(),
+                Mode::Grid => div().flex_1().flex().flex_col().opacity(k).child(self.grid(cx)).into_any_element(),
+                Mode::Single => div().flex_1().flex().flex_col().opacity(k).child(self.single(cx)).into_any_element(),
             }
         };
         div()
