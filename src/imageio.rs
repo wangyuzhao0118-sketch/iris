@@ -214,14 +214,14 @@ pub fn decode(path: &Path, max_px: u32, animate: bool) -> Result<Decoded, String
         for i in 0..count.min(MAX_ANIM_FRAMES) {
             let Some(img) = src.image(i, px) else { break };
             let delay = src.props(i).as_ref().and_then(frame_delay).unwrap_or(0.1);
-            let buf = to_bgra(img);
+            let buf = cgimage_to_bgra(img);
             unsafe { CGImageRelease(img) };
             frames.push(Frame::from_parts(buf, 0, 0, Delay::from_numer_denom_ms(normalize_delay(delay), 1)));
         }
     }
     if frames.is_empty() {
         let img = src.image(0, max_px.min(long)).ok_or("解码失败（文件可能已损坏）")?;
-        let buf = to_bgra(img);
+        let buf = cgimage_to_bgra(img);
         unsafe { CGImageRelease(img) };
         frames.push(Frame::new(buf));
     }
@@ -229,7 +229,7 @@ pub fn decode(path: &Path, max_px: u32, animate: bool) -> Result<Decoded, String
 }
 
 /// 把 CGImage 画进 sRGB 的 BGRA 缓冲区，再去掉预乘（gpui 用的是非预乘 alpha）
-fn to_bgra(img: CGImageRef) -> RgbaImage {
+pub fn cgimage_to_bgra(img: CGImageRef) -> RgbaImage {
     let (w, h) = unsafe { (CGImageGetWidth(img), CGImageGetHeight(img)) };
     let mut buf = vec![0u8; w * h * 4];
     unsafe {

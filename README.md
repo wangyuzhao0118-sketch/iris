@@ -1,6 +1,8 @@
 # Lumen：本地看图看片
 
-一个专注于浏览本地图片和视频的 macOS 小软件。打开文件夹后先看缩略图网格，回车进入单张查看，方向键切换，Esc 返回网格。基于 Rust + GPUI，图片用系统自带的 ImageIO 解码。
+一个专注于浏览本地图片和视频的 macOS 小软件。打开文件夹后先看缩略图网格，回车进入单张查看，方向键切换，Esc 返回网格。基于 Rust + GPUI，图片用系统自带的 ImageIO 解码，视频用 AVPlayer 硬件解码、Metal 直接绘制。
+
+视频会记住播放位置（存在 `~/Library/Application Support/Lumen/positions.txt`），下次打开从那里继续。暂不支持 mkv / webm / avi 等 macOS 自带解码器不认的格式。
 
 ## 运行
 
@@ -24,6 +26,12 @@ cargo run --release -- ~/Pictures
 | 单张 | 滚轮，或 ⌘ + 触控板滚动 | 以光标为中心缩放 |
 | 单张 | 拖拽，或触控板滚动 | 放大后平移 |
 | 单张 | 双击 | 在适应窗口和实际像素之间切换 |
+| 视频 | 空格 / K / 单击画面 | 播放 / 暂停 |
+| 视频 | ← → | 快退 / 快进 5 秒 |
+| 视频 | ↑ ↓ / PageUp PageDown | 上一个 / 下一个文件 |
+| 视频 | [ / ] | 减速 / 加速（0.5× ~ 3×） |
+| 视频 | M | 静音 |
+| 视频 | Esc | 回到网格 |
 | 任意 | ⌘O | 打开文件或文件夹 |
 | 任意 | F / ⌃⌘F | 全屏 |
 
@@ -32,12 +40,14 @@ cargo run --release -- ~/Pictures
 ```bash
 # 只解码、打印尺寸和耗时，不开窗口
 cargo run --release -- --selftest-decode a.jpg b.heic
-# 启动后每 0.8 秒执行一个动作，方便截图检查各个状态
+# 取视频缩略图并播放 3 秒，打印帧数和画面尺寸
+cargo run --release -- --selftest-video a.mp4
+# 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
 ```
 
 ## 进度
 
 - [x] M1：打开文件夹、缩略图网格、单张看图（缩放、平移、切换、预加载、GIF 动图）
-- [ ] M2：视频播放（复用 prj22 的 AVPlayer + Metal 播放器）、视频缩略图、记住播放位置
+- [x] M2：视频播放（移植 prj22 的 AVPlayer + Metal 播放器）、竖拍视频转正、视频缩略图和时长、记住播放位置
 - [ ] M3：磁盘缩略图缓存、过渡动画、Finder「打开方式」、打包 .app

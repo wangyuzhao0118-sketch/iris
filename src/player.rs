@@ -1,0 +1,750 @@
+#![allow(unexpected_cfgs)] // objc 0.2 的宏会触发这个警告
+//! 视频播放：用 macOS 自带的 AVPlayer 解码（硬件加速、带声音），
+//! 通过 AVPlayerItemVideoOutput 取出每一帧，交给 gpui 的 surface 元素用 Metal 直接绘制。
+//! 移植自 prj22（Lithium）的播放器，去掉了远程播放，加上：
+//! - 手机竖拍视频按旋转信息转正（AVVideoComposition）
+//! - 记住播放位置（见 `resume`）
+//! - 视频缩略图和时长（AVAssetImageGenerator）
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use core_foundation::base::TCFType;
+use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use gpui::{Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Task, Window, canvas, div, prelude::*, px, surface};
+use image::Frame;
+use objc::runtime::{BOOL, NO, Object, YES};
+use objc::{class, msg_send, sel, sel_impl};
+
+use crate::{imageio, resume, theme};
+
+type Id = *mut Object;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CMTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct CGAffineTransform {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {
+    static AVMediaTypeVideo: Id;
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    fn CMTimeGetSeconds(time: CMTime) -> f64;
+    fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime;
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    static kCVPixelBufferPixelFormatTypeKey: Id;
+    static kCVPixelBufferMetalCompatibilityKey: Id;
+    static kCVPixelBufferIOSurfacePropertiesKey: Id;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageRelease(img: *const c_void);
+}
+
+/// gpui 的 surface 只接受这种像素格式（'420f'）
+const PIXEL_FORMAT_420F: u32 = 0x3432_3066;
+
+fn seconds(t: CMTime) -> Option<f64> {
+    let s = unsafe { CMTimeGetSeconds(t) };
+    (s.is_finite() && s >= 0.0).then_some(s)
+}
+
+unsafe fn nsstring(s: &str) -> Id {
+    let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+    unsafe { msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()] }
+}
+
+/// 本地文件 → AVURLAsset（autorelease）
+unsafe fn asset_for(path: &Path) -> Id {
+    unsafe {
+        let nsurl: Id = msg_send![class!(NSURL), fileURLWithPath: nsstring(&path.to_string_lossy())];
+        if nsurl.is_null() {
+            return std::ptr::null_mut();
+        }
+        msg_send![class!(AVURLAsset), URLAssetWithURL: nsurl options: std::ptr::null_mut::<Object>()]
+    }
+}
+
+/// 视频轨的旋转信息不是单位矩阵（手机竖拍的视频）
+unsafe fn has_rotation(asset: Id) -> bool {
+    unsafe {
+        let tracks: Id = msg_send![asset, tracksWithMediaType: AVMediaTypeVideo];
+        let n: usize = msg_send![tracks, count];
+        if n == 0 {
+            return false;
+        }
+        let track: Id = msg_send![tracks, objectAtIndex: 0usize];
+        let t: CGAffineTransform = msg_send![track, preferredTransform];
+        t != CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    }
+}
+
+/// 对 AVPlayer 的最小封装；只在主线程使用
+struct Native {
+    player: Id,
+    item: Id,
+    output: Id,
+}
+
+impl Native {
+    fn open(path: &Path) -> Option<Native> {
+        unsafe {
+            let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            let asset = asset_for(path);
+            let result = if asset.is_null() {
+                None
+            } else {
+                let item: Id = msg_send![class!(AVPlayerItem), playerItemWithAsset: asset];
+                let _: Id = msg_send![item, retain];
+                // 竖拍视频：让 AVFoundation 按旋转信息输出转正后的画面
+                if has_rotation(asset) {
+                    let comp: Id = msg_send![class!(AVVideoComposition), videoCompositionWithPropertiesOfAsset: asset];
+                    let _: () = msg_send![item, setVideoComposition: comp];
+                }
+                let fmt: Id = msg_send![class!(NSNumber), numberWithUnsignedInt: PIXEL_FORMAT_420F];
+                let yes: Id = msg_send![class!(NSNumber), numberWithBool: YES];
+                let empty: Id = msg_send![class!(NSDictionary), dictionary];
+                let keys = [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferIOSurfacePropertiesKey];
+                let vals = [fmt, yes, empty];
+                let attrs: Id = msg_send![class!(NSDictionary), dictionaryWithObjects: vals.as_ptr() forKeys: keys.as_ptr() count: 3usize];
+                let output: Id = msg_send![class!(AVPlayerItemVideoOutput), alloc];
+                let output: Id = msg_send![output, initWithPixelBufferAttributes: attrs];
+                let _: () = msg_send![item, addOutput: output];
+                let player: Id = msg_send![class!(AVPlayer), playerWithPlayerItem: item];
+                let _: Id = msg_send![player, retain];
+                Some(Native { player, item, output })
+            };
+            let _: () = msg_send![pool, drain];
+            result
+        }
+    }
+
+    fn play(&self, rate: f32) {
+        unsafe {
+            let _: () = msg_send![self.player, play];
+            let _: () = msg_send![self.player, setRate: rate];
+        }
+    }
+
+    fn pause(&self) {
+        unsafe {
+            let _: () = msg_send![self.player, pause];
+        }
+    }
+
+    fn set_muted(&self, muted: bool) {
+        unsafe {
+            let _: () = msg_send![self.player, setMuted: if muted { YES } else { NO }];
+        }
+    }
+
+    /// 精确跳转。默认的 seekToTime 只会落在关键帧上，关键帧间隔长的视频会跳回很远
+    fn seek(&self, secs: f64) {
+        unsafe {
+            let t = CMTimeMakeWithSeconds(secs.max(0.0), 600);
+            let zero = CMTime { value: 0, timescale: 1, flags: 1, epoch: 0 };
+            let _: () = msg_send![self.player, seekToTime: t toleranceBefore: zero toleranceAfter: zero];
+        }
+    }
+
+    fn current(&self) -> f64 {
+        unsafe {
+            let t: CMTime = msg_send![self.player, currentTime];
+            seconds(t).unwrap_or(0.0)
+        }
+    }
+
+    fn duration(&self) -> Option<f64> {
+        unsafe {
+            let t: CMTime = msg_send![self.item, duration];
+            seconds(t).filter(|d| *d > 0.0)
+        }
+    }
+
+    /// 0 未就绪, 1 可播放, 2 失败
+    fn status(&self) -> isize {
+        unsafe { msg_send![self.item, status] }
+    }
+
+    fn error(&self) -> Option<String> {
+        unsafe {
+            let err: Id = msg_send![self.item, error];
+            if err.is_null() {
+                return None;
+            }
+            let desc: Id = msg_send![err, localizedDescription];
+            let p: *const c_char = msg_send![desc, UTF8String];
+            (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+        }
+    }
+
+    /// 取当前时刻应显示的新帧
+    fn frame(&self) -> Option<CVPixelBuffer> {
+        unsafe {
+            let host = CACurrentMediaTime();
+            let it: CMTime = msg_send![self.output, itemTimeForHostTime: host];
+            let has: BOOL = msg_send![self.output, hasNewPixelBufferForItemTime: it];
+            if has == NO {
+                return None;
+            }
+            let pb: *mut c_void =
+                msg_send![self.output, copyPixelBufferForItemTime: it itemTimeForDisplay: std::ptr::null_mut::<CMTime>()];
+            if pb.is_null() {
+                return None;
+            }
+            let buf = CVPixelBuffer::wrap_under_create_rule(pb as CVPixelBufferRef);
+            (buf.get_pixel_format() == PIXEL_FORMAT_420F).then_some(buf)
+        }
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send![self.player, pause];
+            let _: () = msg_send![self.player, replaceCurrentItemWithPlayerItem: std::ptr::null_mut::<Object>()];
+            let _: () = msg_send![self.item, removeOutput: self.output];
+            let _: () = msg_send![self.output, release];
+            let _: () = msg_send![self.item, release];
+            let _: () = msg_send![self.player, release];
+        }
+    }
+}
+
+// ==================================================================== 缩略图
+
+/// 视频缩略图：取 10% 处（最多第 3 秒）的一帧，按旋转信息转正；同时返回时长。
+/// 在后台线程调用。
+pub fn thumbnail(path: &Path, max_px: u32) -> Result<(Frame, Option<f64>), String> {
+    unsafe {
+        let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+        let res = (|| {
+            let asset = asset_for(path);
+            if asset.is_null() {
+                return Err("无法读取文件".to_string());
+            }
+            let dur_t: CMTime = msg_send![asset, duration];
+            let dur = seconds(dur_t).filter(|d| *d > 0.0);
+            let gen_: Id = msg_send![class!(AVAssetImageGenerator), assetImageGeneratorWithAsset: asset];
+            let _: () = msg_send![gen_, setAppliesPreferredTrackTransform: YES];
+            let size = CGSize { width: max_px as f64, height: max_px as f64 };
+            let _: () = msg_send![gen_, setMaximumSize: size];
+            let at = dur.map(|d| (d * 0.1).min(3.0)).unwrap_or(0.0);
+            let t = CMTimeMakeWithSeconds(at, 600);
+            let mut err: Id = std::ptr::null_mut();
+            let img: *const c_void =
+                msg_send![gen_, copyCGImageAtTime: t actualTime: std::ptr::null_mut::<CMTime>() error: &mut err as *mut Id];
+            if img.is_null() {
+                let msg = if err.is_null() {
+                    "无法取出画面".to_string()
+                } else {
+                    let desc: Id = msg_send![err, localizedDescription];
+                    let p: *const c_char = msg_send![desc, UTF8String];
+                    if p.is_null() { "无法取出画面".to_string() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+                };
+                return Err(msg);
+            }
+            let buf = imageio::cgimage_to_bgra(img);
+            CGImageRelease(img);
+            Ok((Frame::new(buf), dur))
+        })();
+        let _: () = msg_send![pool, drain];
+        res
+    }
+}
+
+// ==================================================================== 界面
+
+pub struct VideoView {
+    native: Option<Native>,
+    path: Option<PathBuf>,
+    frame: Option<CVPixelBuffer>,
+    playing: bool,
+    speed: f32,
+    muted: bool,
+    pos: f64,
+    dur: Option<f64>,
+    error: Option<String>,
+    /// 打开后等播放器就绪再跳到上次的位置
+    pending_seek: Option<f64>,
+    /// 画面下方的临时提示，比如「从 03:20 继续播放」
+    notice: Option<(String, Instant)>,
+    seek_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    dragging: bool,
+    last_ui: Instant,
+    last_save: Instant,
+    _ticker: Option<Task<()>>,
+    _quit: gpui::Subscription,
+}
+
+impl Drop for VideoView {
+    fn drop(&mut self) {
+        self.save_position();
+    }
+}
+
+pub const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+pub fn fmt_time(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    let (h, m, s) = (s / 3600, s % 3600 / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
+}
+
+/// AVFoundation 解不了的常见格式，直接给出提示，不用等它报错
+pub fn is_unsupported(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "mkv" | "webm" | "avi" | "flv" | "wmv" | "rmvb" | "rm" | "ogv")
+}
+
+impl VideoView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        // 退出程序时记下播放位置
+        let quit = cx.on_app_quit(|v, _| {
+            v.save_position();
+            async {}
+        });
+        Self {
+            _quit: quit,
+            native: None,
+            path: None,
+            frame: None,
+            playing: false,
+            speed: 1.0,
+            muted: false,
+            pos: 0.0,
+            dur: None,
+            error: None,
+            pending_seek: None,
+            notice: None,
+            seek_bounds: Rc::default(),
+            dragging: false,
+            last_ui: Instant::now(),
+            last_save: Instant::now(),
+            _ticker: None,
+        }
+    }
+
+    pub fn debug_state(&self) -> String {
+        match &self.native {
+            None => format!("关闭 error={:?}", self.error),
+            Some(n) => format!(
+                "播放={} 位置={:.1} 速度={} 有画面={} 提示={:?} error={:?}",
+                self.playing,
+                n.current(),
+                self.speed,
+                self.frame.is_some(),
+                self.notice.as_ref().map(|x| &x.0),
+                self.error
+            ),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 打开本地视频并开始播放；有上次的位置就从那里继续
+    pub fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.close(cx);
+        self.path = Some(path.to_path_buf());
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if is_unsupported(&name) {
+            self.error = Some("macOS 自带的解码器不支持这种格式（mkv / webm / avi 等），以后的版本会处理".into());
+            cx.notify();
+            return;
+        }
+        let Some(native) = Native::open(path) else {
+            self.error = Some("无法打开这个文件".into());
+            cx.notify();
+            return;
+        };
+        native.set_muted(self.muted);
+        native.play(self.speed);
+        self.native = Some(native);
+        self.playing = true;
+        self.pending_seek = resume::load(path);
+        self.last_save = Instant::now();
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(15)).await;
+                let alive = this.update(cx, |v, cx| v.poll(cx)).unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    /// 关闭并记下播放位置
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.save_position();
+        self.native = None;
+        self.path = None;
+        self._ticker = None;
+        self.frame = None;
+        self.playing = false;
+        self.pos = 0.0;
+        self.dur = None;
+        self.error = None;
+        self.pending_seek = None;
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn save_position(&mut self) {
+        // 还没跳到上次的位置就关掉了，不要用 0 覆盖记录
+        if self.pending_seek.is_some() {
+            return;
+        }
+        if let (Some(n), Some(p)) = (&self.native, &self.path) {
+            resume::save(p, n.current(), n.duration().or(self.dur));
+        }
+        self.last_save = Instant::now();
+    }
+
+    /// 定时调用：取新帧、刷新进度。返回 false 表示播放器已关闭
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(n) = &self.native else { return false };
+        let mut dirty = false;
+        if let Some(f) = n.frame() {
+            self.frame = Some(f);
+            dirty = true;
+        }
+        if let Some(at) = self.pending_seek {
+            if n.status() == 1 {
+                let dur = n.duration();
+                // 记录比视频还长（文件被替换过）就不跳了
+                if dur.is_none_or(|d| at < d - 1.0) {
+                    n.seek(at);
+                    self.pos = at;
+                    self.notice = Some((format!("从 {} 继续播放", fmt_time(at)), Instant::now()));
+                }
+                self.pending_seek = None;
+                dirty = true;
+            }
+        }
+        if self.last_ui.elapsed() > Duration::from_millis(250) {
+            self.last_ui = Instant::now();
+            self.pos = n.current();
+            self.dur = n.duration();
+            if n.status() == 2 {
+                self.error = Some(n.error().unwrap_or_else(|| "无法播放".into()));
+                self.playing = false;
+            }
+            // 播放到结尾 AVPlayer 会自动暂停
+            if self.playing && self.dur.is_some_and(|d| self.pos >= d - 0.05) {
+                self.playing = false;
+            }
+            if self.notice.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(3)) {
+                self.notice = None;
+            }
+            dirty = true;
+        }
+        if self.playing && self.last_save.elapsed() > Duration::from_secs(10) {
+            self.save_position();
+        }
+        if dirty {
+            cx.notify();
+        }
+        true
+    }
+
+    pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        let Some(n) = &self.native else { return };
+        if self.playing {
+            n.pause();
+            self.playing = false;
+            self.save_position();
+        } else {
+            if self.dur.is_some_and(|d| self.pos >= d - 0.5) {
+                n.seek(0.0);
+            }
+            n.play(self.speed);
+            self.playing = true;
+        }
+        cx.notify();
+    }
+
+    fn seek_to(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let Some(n) = &self.native else { return };
+        // 正好跳到结尾时 AVPlayer 会卡住，留 0.1 秒
+        let secs = match self.dur {
+            Some(d) => secs.clamp(0.0, (d - 0.1).max(0.0)),
+            None => secs.max(0.0),
+        };
+        n.seek(secs);
+        self.pos = secs;
+        self.pending_seek = None;
+        cx.notify();
+    }
+
+    pub fn skip(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let p = self.native.as_ref().map(|n| n.current()).unwrap_or(self.pos);
+        self.seek_to(p + delta, cx);
+    }
+
+    fn seek_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let (Some(b), Some(d)) = (self.seek_bounds.get(), self.dur) else { return };
+        let frac = ((x - b.left()) / b.size.width).clamp(0.0, 1.0) as f64;
+        self.seek_to(frac * d, cx);
+    }
+
+    /// `dir` 为 1 加速、-1 减速、0 循环切换
+    pub fn change_speed(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let i = SPEEDS.iter().position(|s| *s == self.speed).unwrap_or(2);
+        let j = match dir {
+            1 => (i + 1).min(SPEEDS.len() - 1),
+            -1 => i.saturating_sub(1),
+            _ => (i + 1) % SPEEDS.len(),
+        };
+        self.speed = SPEEDS[j];
+        if let (Some(n), true) = (&self.native, self.playing) {
+            n.play(self.speed);
+        }
+        self.notice = Some((format!("{}× 速度", self.speed), Instant::now()));
+        cx.notify();
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        if let Some(n) = &self.native {
+            n.set_muted(self.muted);
+        }
+        cx.notify();
+    }
+}
+
+fn ctl(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.))
+        .min_w(px(30.))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .text_xs()
+        .text_color(theme::muted())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+        .child(text.into())
+}
+
+impl Render for VideoView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let progress = match self.dur {
+            Some(d) if d > 0.0 => (self.pos / d).clamp(0.0, 1.0) as f32,
+            _ => 0.0,
+        };
+        let bounds_cell = self.seek_bounds.clone();
+        let status = if let Some(e) = &self.error {
+            Some(e.clone())
+        } else if let Some((n, _)) = &self.notice {
+            Some(n.clone())
+        } else if self.frame.is_none() && self.native.is_some() {
+            Some("正在打开…".to_string())
+        } else {
+            None
+        };
+        let has_player = self.native.is_some();
+        div()
+            .id("video")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::stage())
+            .child(
+                // 画面：单击暂停 / 播放
+                div()
+                    .id("video-screen")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(has_player, |d| d.cursor_pointer())
+                    .on_click(cx.listener(|v, ev: &gpui::ClickEvent, _, cx| {
+                        if ev.click_count() == 1 {
+                            v.toggle(cx);
+                        }
+                    }))
+                    .when_some(self.frame.clone(), |d, f| d.child(surface(f).size_full()))
+                    .when_some(status, |d, s| {
+                        let center = self.error.is_some();
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .when(center, |d| d.top_0().bottom_0().items_center())
+                                .when(!center, |d| d.bottom_4())
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .max_w(px(520.))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(gpui::black().opacity(0.6))
+                                        .text_sm()
+                                        .text_color(if self.error.is_some() { theme::bad() } else { theme::text() })
+                                        .child(s),
+                                ),
+                        )
+                    }),
+            )
+            .when(has_player, |d| {
+                d.child(
+                    // 进度条：点击或拖动跳转
+                    div()
+                        .id("seek")
+                        .px_3()
+                        .pt_2()
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .bg(theme::bar())
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                            v.dragging = true;
+                            v.seek_at(ev.position.x, cx);
+                        }))
+                        .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                            if v.dragging {
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    v.seek_at(ev.position.x, cx);
+                                } else {
+                                    v.dragging = false;
+                                }
+                            }
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme::border())
+                                .child(canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+                                .child(div().h_full().rounded_full().bg(theme::accent()).w(gpui::relative(progress))),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .bg(theme::bar())
+                        .child(ctl("v-back", "« 10").on_click(cx.listener(|v, _, _, cx| v.skip(-10.0, cx))))
+                        .child(ctl("v-play", if self.playing { "❚❚" } else { "▶" }).text_sm().on_click(cx.listener(|v, _, _, cx| v.toggle(cx))))
+                        .child(ctl("v-fwd", "10 »").on_click(cx.listener(|v, _, _, cx| v.skip(10.0, cx))))
+                        .child(
+                            div()
+                                .pl_1()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme::muted())
+                                .whitespace_nowrap()
+                                .child(format!("{} / {}", fmt_time(self.pos), self.dur.map(fmt_time).unwrap_or_else(|| "--:--".into()))),
+                        )
+                        .child(div().flex_1())
+                        .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child("空格 播放/暂停 · ← → 快退/快进 · ↑ ↓ 切换"))
+                        .child(div().w(px(8.)))
+                        .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.change_speed(0, cx))))
+                        .child(
+                            ctl("v-mute", if self.muted { "静音" } else { "声音" })
+                                .when(self.muted, |d| d.text_color(theme::accent()))
+                                .on_click(cx.listener(|v, _, _, cx| v.toggle_mute(cx))),
+                        ),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times() {
+        assert_eq!(fmt_time(5.4), "00:05");
+        assert_eq!(fmt_time(3725.0), "1:02:05");
+        assert!(is_unsupported("a.MKV") && !is_unsupported("a.mp4"));
+    }
+}
+
+/// `lumen --selftest-video 路径`：不开窗口，播放几秒并打印解码结果，再取缩略图
+pub fn selftest(path: &Path) {
+    use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
+    let t = Instant::now();
+    match thumbnail(path, 384) {
+        Ok((f, d)) => println!("缩略图 {}×{} 时长 {:?}（{:.1?}）", f.buffer().width(), f.buffer().height(), d, t.elapsed()),
+        Err(e) => println!("缩略图失败：{e}"),
+    }
+    let Some(n) = Native::open(path) else {
+        println!("无法打开 {}", path.display());
+        return;
+    };
+    n.set_muted(true);
+    n.play(1.0);
+    let start = Instant::now();
+    let mut frames = 0;
+    let mut last: Option<(usize, usize)> = None;
+    while start.elapsed() < Duration::from_secs(3) {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::from_millis(15), false);
+        if let Some(f) = n.frame() {
+            frames += 1;
+            last = Some((f.get_width(), f.get_height()));
+        }
+        if n.status() == 2 {
+            println!("失败：{:?}", n.error());
+            return;
+        }
+    }
+    println!("status={} 时长={:?} 位置={:.2} 3 秒取到 {frames} 帧 画面={:?}", n.status(), n.duration(), n.current(), last);
+}

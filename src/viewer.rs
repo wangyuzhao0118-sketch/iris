@@ -4,25 +4,33 @@
 //!   缩略图在后台线程解码，同时最多 `THUMB_JOBS` 个，后请求的先做（正在看的那屏优先）。
 //! - 单张查看先按屏幕大小解码（快），放大到超过这个分辨率时再解码原图；
 //!   前后各 `PRELOAD` 张提前解码，切换时直接显示。
+//! - 视频在单张视图里用 `VideoView` 播放；网格里的视频格子显示一帧画面和时长。
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    App, ClickEvent, Context, CursorStyle, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    App, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     PathPromptOptions, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Size, Task,
     UniformListScrollHandle, Window, WindowControlArea, actions, div, img, point, prelude::*, px, size, uniform_list,
 };
 
 use crate::imageio;
 use crate::library::{self, Entry, Kind, SortKey, fmt_bytes};
+use crate::player::{self, VideoView, fmt_time};
 use crate::theme;
 
 actions!(
     lumen,
-    [Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName, SortModified, SortSize]
+    [
+        Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
+        SortModified, SortSize, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown
+    ]
 );
+
+/// 视频快退 / 快进的秒数
+const SEEK_STEP: f64 = 5.0;
 
 /// 顶栏高度
 pub const BAR_H: f32 = 40.;
@@ -55,7 +63,8 @@ pub enum Mode {
 enum Thumb {
     Queued,
     Loading,
-    Ready { img: Arc<RenderImage>, used: u64 },
+    /// `dur`：视频的时长
+    Ready { img: Arc<RenderImage>, used: u64, dur: Option<f64> },
     Failed,
 }
 
@@ -93,6 +102,7 @@ pub struct Viewer {
     stage: Size<Pixels>,
     scale_factor: f32,
     title: String,
+    video: Entity<VideoView>,
     _scan: Option<Task<()>>,
 }
 
@@ -127,8 +137,37 @@ impl Viewer {
             stage: size(px(1200.), px(800.)),
             scale_factor: 2.0,
             title: String::new(),
+            video: cx.new(VideoView::new),
             _scan: None,
         }
+    }
+
+    /// 调试用：当前状态的一行描述
+    pub fn debug_state(&self, cx: &App) -> String {
+        let name = self.entries.get(self.selected).map(|e| e.name.as_str()).unwrap_or("-");
+        let v = self.video.read(cx);
+        format!("mode={:?} selected={} {name} zoom={:?} video={}", self.mode, self.selected, self.zoom, v.debug_state())
+    }
+
+    fn current_is_video(&self) -> bool {
+        self.entries.get(self.selected).is_some_and(|e| e.kind == Kind::Video)
+    }
+
+    /// 让播放器跟上当前状态：单张视图选中视频时播放它，否则关掉（顺便记下播放位置）
+    fn sync_video(&mut self, cx: &mut Context<Self>) {
+        let want = match self.mode {
+            Mode::Single => self.entries.get(self.selected).filter(|e| e.kind == Kind::Video).map(|e| e.path.clone()),
+            Mode::Grid => None,
+        };
+        self.video.update(cx, |v, cx| {
+            if v.path() == want.as_deref() {
+                return;
+            }
+            match &want {
+                Some(p) => v.open(p, cx),
+                None => v.close(cx),
+            }
+        });
     }
 
     // ------------------------------------------------------------------ 打开
@@ -148,6 +187,7 @@ impl Viewer {
         self.error = None;
         self.mode = Mode::Grid;
         self.selected = 0;
+        self.sync_video(cx);
         let sort = self.sort;
         cx.notify();
         self._scan = Some(cx.spawn(async move |this, cx| {
@@ -207,6 +247,8 @@ impl Viewer {
             }
         }
         self.thumb_queue.clear();
+        // 旧文件夹还在跑的任务回来时会因为 generation 不同被丢弃，名额直接归还
+        self.thumb_jobs = 0;
         self.upgrading.clear();
     }
 
@@ -233,6 +275,7 @@ impl Viewer {
             Mode::Single => self.ensure_big(cx),
             Mode::Grid => self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top),
         }
+        self.sync_video(cx);
         cx.notify();
     }
 
@@ -250,6 +293,7 @@ impl Viewer {
             Mode::Single => {
                 self.reset_view();
                 self.ensure_big(cx);
+                self.sync_video(cx);
             }
         }
         cx.notify();
@@ -305,7 +349,17 @@ impl Viewer {
             let generation = self.generation;
             cx.spawn(async move |this, cx| {
                 let p = path.clone();
-                let res = cx.background_executor().spawn(async move { imageio::decode(&p, THUMB_PX, false) }).await;
+                let is_video = library::kind_of(&p.to_string_lossy()) == Some(Kind::Video);
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if is_video {
+                            player::thumbnail(&p, THUMB_PX).map(|(f, d)| (vec![f], d))
+                        } else {
+                            imageio::decode(&p, THUMB_PX, false).map(|d| (d.frames, None))
+                        }
+                    })
+                    .await;
                 this.update(cx, |v, cx| {
                     if v.generation != generation {
                         return;
@@ -313,7 +367,7 @@ impl Viewer {
                     v.thumb_jobs -= 1;
                     v.tick += 1;
                     let t = match res {
-                        Ok(d) => Thumb::Ready { img: Arc::new(RenderImage::new(d.frames)), used: v.tick },
+                        Ok((frames, dur)) => Thumb::Ready { img: Arc::new(RenderImage::new(frames)), used: v.tick, dur },
                         Err(_) => Thumb::Failed,
                     };
                     v.thumbs.insert(path, t);
@@ -555,11 +609,15 @@ impl Viewer {
     fn on_next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
         self.step(1, cx);
     }
+    /// 网格里上下移动一整行；单张视图里就是上一个 / 下一个
+    fn row_step(&self) -> isize {
+        if self.mode == Mode::Grid { self.cols as isize } else { 1 }
+    }
     fn on_up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(-(self.cols as isize), cx);
+        self.step(-self.row_step(), cx);
     }
     fn on_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
-        self.step(self.cols as isize, cx);
+        self.step(self.row_step(), cx);
     }
     fn on_first(&mut self, _: &First, _: &mut Window, cx: &mut Context<Self>) {
         self.select(0, cx);
@@ -671,10 +729,8 @@ impl Viewer {
                     let end = (start + cols).min(v.entries.len());
                     let mut r = div().flex().gap(px(GAP)).px(px(PAD)).pt(px(if row == 0 { PAD } else { 0. })).pb(px(GAP));
                     for i in start..end {
-                        if v.entries[i].kind == Kind::Image {
-                            let p = v.entries[i].path.clone();
-                            v.request_thumb(&p);
-                        }
+                        let p = v.entries[i].path.clone();
+                        v.request_thumb(&p);
                         r = r.child(v.tile(i, cell, cx));
                     }
                     out.push(r);
@@ -690,8 +746,14 @@ impl Viewer {
     fn tile(&self, i: usize, cell: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let e = &self.entries[i];
         let selected = i == self.selected;
-        let pic = match (e.kind, self.thumb(&e.path)) {
-            (Kind::Image, Some(t)) => {
+        let video = e.kind == Kind::Video;
+        let failed = matches!(self.thumbs.get(&e.path), Some(Thumb::Failed));
+        let dur = match self.thumbs.get(&e.path) {
+            Some(Thumb::Ready { dur, .. }) => *dur,
+            _ => None,
+        };
+        let pic = match self.thumb(&e.path) {
+            Some(t) => {
                 // 比格子还小的图按原大小显示，不放大
                 let s = t.size(0);
                 let (w, h) = (s.width.0 as f32 / self.scale_factor, s.height.0 as f32 / self.scale_factor);
@@ -701,20 +763,36 @@ impl Viewer {
                     img(t).size_full().object_fit(ObjectFit::Contain).into_any_element()
                 }
             }
-            (Kind::Image, None) => {
-                let failed = matches!(self.thumbs.get(&e.path), Some(Thumb::Failed));
-                div().text_xs().text_color(theme::faint()).child(if failed { "无法解码" } else { "" }).into_any_element()
-            }
-            (Kind::Video, _) => div()
+            None if video => div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_1()
                 .text_color(theme::muted())
                 .child(div().text_2xl().child("▶"))
-                .child(div().text_xs().text_color(theme::faint()).child("视频"))
+                .child(div().text_xs().text_color(theme::faint()).child(if failed || player::is_unsupported(&e.name) {
+                    "格式暂不支持"
+                } else {
+                    "视频"
+                }))
                 .into_any_element(),
+            None => div().text_xs().text_color(theme::faint()).child(if failed { "无法解码" } else { "" }).into_any_element(),
         };
+        // 视频：左下角播放标记，右下角时长
+        let badge = |text: String| {
+            div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(gpui::black().opacity(0.6)).text_xs().text_color(gpui::white()).child(text)
+        };
+        let overlay = (video && self.thumb(&e.path).is_some()).then(|| {
+            div()
+                .absolute()
+                .left(px(8.))
+                .right(px(8.))
+                .bottom(px(8.))
+                .flex()
+                .justify_between()
+                .child(badge("▶".into()))
+                .when_some(dur, |d, s| d.child(badge(fmt_time(s))))
+        });
         div()
             .id(("tile", i))
             .w(px(cell))
@@ -727,6 +805,7 @@ impl Viewer {
                 div()
                     .w(px(cell))
                     .h(px(cell))
+                    .relative()
                     .rounded_md()
                     .overflow_hidden()
                     .bg(theme::card())
@@ -736,7 +815,8 @@ impl Viewer {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(pic),
+                    .child(pic)
+                    .children(overlay),
             )
             .child(
                 div()
@@ -774,7 +854,7 @@ impl Viewer {
         let center = |s: String| div().size_full().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child(s);
         let Some(e) = self.entries.get(self.selected) else { return stage };
         if e.kind == Kind::Video {
-            return stage.child(center("视频播放会在 M2 接入".into()));
+            return stage.child(self.video.clone());
         }
         let (sw, sh) = (self.stage.width, self.stage.height);
         match self.big.get(&e.path) {
@@ -867,8 +947,15 @@ impl Render for Viewer {
             .track_focus(&self.focus)
             .key_context(match self.mode {
                 Mode::Grid => "Grid",
+                Mode::Single if self.current_is_video() => "Video",
                 Mode::Single => "Single",
             })
+            .on_action(cx.listener(|v, _: &PlayPause, _, cx| v.video.update(cx, |p, cx| p.toggle(cx))))
+            .on_action(cx.listener(|v, _: &SeekBack, _, cx| v.video.update(cx, |p, cx| p.skip(-SEEK_STEP, cx))))
+            .on_action(cx.listener(|v, _: &SeekForward, _, cx| v.video.update(cx, |p, cx| p.skip(SEEK_STEP, cx))))
+            .on_action(cx.listener(|v, _: &ToggleMute, _, cx| v.video.update(cx, |p, cx| p.toggle_mute(cx))))
+            .on_action(cx.listener(|v, _: &SpeedUp, _, cx| v.video.update(cx, |p, cx| p.change_speed(1, cx))))
+            .on_action(cx.listener(|v, _: &SpeedDown, _, cx| v.video.update(cx, |p, cx| p.change_speed(-1, cx))))
             .on_action(cx.listener(|v, _: &Open, _, cx| v.prompt_open(cx)))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
             .on_action(cx.listener(|v, _: &SortName, _, cx| v.set_sort(SortKey::Name, cx)))

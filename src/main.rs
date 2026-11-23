@@ -1,9 +1,12 @@
 //! Lumen：本地看图看片。
 //!
 //! 用法：`lumen [文件夹或文件]`
-//! 调试：`lumen --selftest-decode 路径…` 只解码并打印耗时，不打开窗口。
+//! 调试：`lumen --selftest-decode 路径…` 只解码并打印耗时，不打开窗口；
+//! `lumen --selftest-video 路径` 取缩略图并播放 3 秒。
 mod imageio;
 mod library;
+mod player;
+mod resume;
 mod theme;
 mod viewer;
 
@@ -62,6 +65,12 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
         "sort-name" => Box::new(SortName),
         "sort-modified" => Box::new(SortModified),
         "sort-size" => Box::new(SortSize),
+        "play-pause" => Box::new(PlayPause),
+        "seek-back" => Box::new(SeekBack),
+        "seek-forward" => Box::new(SeekForward),
+        "mute" => Box::new(ToggleMute),
+        "speed-up" => Box::new(SpeedUp),
+        "speed-down" => Box::new(SpeedDown),
         "wait" => return Some(Box::new(gpui::NoAction)),
         _ => return None,
     })
@@ -71,6 +80,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest-decode") {
         return selftest_decode(&args[1..]);
+    }
+    if args.len() == 2 && args[0] == "--selftest-video" {
+        return player::selftest(std::path::Path::new(&args[1]));
     }
     let debug_actions = args.iter().position(|a| a == "--debug-actions").and_then(|i| args.get(i + 1)).cloned();
     let open: Option<PathBuf> =
@@ -112,8 +124,27 @@ fn main() {
             KeyBinding::new("0", ZoomFit, Some("Single")),
             KeyBinding::new("1", ZoomActual, Some("Single")),
             KeyBinding::new("f", ToggleFullscreen, Some("Single")),
+            // 视频：← → 快退快进，↑ ↓ 切换文件
+            KeyBinding::new("space", PlayPause, Some("Video")),
+            KeyBinding::new("k", PlayPause, Some("Video")),
+            KeyBinding::new("left", SeekBack, Some("Video")),
+            KeyBinding::new("right", SeekForward, Some("Video")),
+            KeyBinding::new("up", Prev, Some("Video")),
+            KeyBinding::new("down", Next, Some("Video")),
+            KeyBinding::new("pageup", Prev, Some("Video")),
+            KeyBinding::new("pagedown", Next, Some("Video")),
+            KeyBinding::new("home", First, Some("Video")),
+            KeyBinding::new("end", Last, Some("Video")),
+            KeyBinding::new("escape", Back, Some("Video")),
+            KeyBinding::new("enter", Back, Some("Video")),
+            KeyBinding::new("m", ToggleMute, Some("Video")),
+            KeyBinding::new("]", SpeedUp, Some("Video")),
+            KeyBinding::new("[", SpeedDown, Some("Video")),
+            KeyBinding::new("f", ToggleFullscreen, Some("Video")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // 只有一个窗口，关掉就退出（退出时播放器会记下播放位置）
+        cx.on_window_closed(|cx| cx.quit()).detach();
         cx.set_menus(vec![
             Menu { name: "Lumen".into(), items: vec![MenuItem::action("退出 Lumen", Quit)] },
             Menu { name: "文件".into(), items: vec![MenuItem::action("打开…", Open)] },
@@ -168,8 +199,11 @@ fn main() {
                         eprintln!("未知动作：{name}");
                         continue;
                     };
-                    let r = window.update(cx, |_, window, cx| window.dispatch_action(action, cx));
-                    eprintln!("debug-action {name}: {:?}", r.is_ok());
+                    window.update(cx, |_, window, cx| window.dispatch_action(action, cx)).ok();
+                    // 等动作处理完再打印状态
+                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                    let state = window.update(cx, |v, _, cx| v.debug_state(cx)).unwrap_or_default();
+                    eprintln!("debug-action {name}: {state}");
                 }
             })
             .detach();
