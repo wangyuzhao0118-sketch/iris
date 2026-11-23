@@ -365,6 +365,15 @@ fn decode_source(src: &Source, max_px: u32, animate: bool) -> Result<Decoded, St
 
 /// 把 BGRA（非预乘）像素编码成图片文件数据：不透明的用 JPEG（小），有透明的用 PNG
 pub fn encode(img: &RgbaImage) -> Option<Vec<u8>> {
+    encode_as(img, false)
+}
+
+/// 无损 PNG（自测导出对比图用）
+pub fn encode_png(img: &RgbaImage) -> Option<Vec<u8>> {
+    encode_as(img, true)
+}
+
+fn encode_as(img: &RgbaImage, png: bool) -> Option<Vec<u8>> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let raw = img.as_raw();
     let opaque = raw.chunks_exact(4).all(|p| p[3] == 255);
@@ -380,7 +389,7 @@ pub fn encode(img: &RgbaImage) -> Option<Vec<u8>> {
             return None;
         }
         let out = CFDataCreateMutable(std::ptr::null(), 0);
-        let uti = CFString::new(if opaque { "public.jpeg" } else { "public.png" });
+        let uti = CFString::new(if opaque && !png { "public.jpeg" } else { "public.png" });
         let dest = CGImageDestinationCreateWithData(out, uti.as_concrete_TypeRef(), 1, std::ptr::null());
         let mut ok = false;
         if !dest.is_null() {

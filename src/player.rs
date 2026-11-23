@@ -18,6 +18,7 @@ use image::Frame;
 use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
+use crate::superres::{self, SuperRes};
 use crate::{imageio, resume, theme};
 
 type Id = *mut Object;
@@ -390,7 +391,22 @@ pub fn thumbnail(path: &Path, max_px: u32) -> Result<(Frame, Option<f64>), Strin
 pub struct VideoView {
     native: Option<Native>,
     path: Option<PathBuf>,
+    /// 屏幕上显示的帧（超分后的，或者就是原帧）
     frame: Option<CVPixelBuffer>,
+    /// 解码出来的原帧；暂停时改窗口大小或开关超分要用它重新处理
+    raw: Option<CVPixelBuffer>,
+    /// MetalFX 超分：第一次用到时创建；不支持时记下原因
+    sr: Option<Result<SuperRes, String>>,
+    /// 用户开关（S 键），整个会话有效
+    sr_on: bool,
+    /// 当前帧用了超分：（原尺寸，输出尺寸，GPU 耗时 ms）
+    sr_state: Option<((u32, u32), (u32, u32), f64)>,
+    /// 上次处理时想要的输出尺寸；变了（改窗口大小）就重新处理
+    sr_target: Option<(u32, u32)>,
+    /// 拖动改窗口大小时尺寸一直在变：新尺寸稳定一会儿再换（重建 MetalFX 放大器要十几毫秒）
+    sr_pending: Option<((u32, u32), Instant)>,
+    /// 画面区域（逻辑像素）和缩放系数，渲染时量出来
+    screen: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
     playing: bool,
     speed: f32,
     muted: bool,
@@ -414,6 +430,9 @@ impl Drop for VideoView {
         self.save_position();
     }
 }
+
+/// 改窗口大小后，新尺寸保持这么久才重建超分
+const SR_RESIZE_SETTLE: Duration = Duration::from_millis(200);
 
 pub const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
@@ -441,6 +460,13 @@ impl VideoView {
             native: None,
             path: None,
             frame: None,
+            raw: None,
+            sr: None,
+            sr_on: true,
+            sr_state: None,
+            sr_target: None,
+            sr_pending: None,
+            screen: Rc::default(),
             playing: false,
             speed: 1.0,
             muted: false,
@@ -461,10 +487,16 @@ impl VideoView {
         match &self.native {
             None => format!("关闭 error={:?}", self.error),
             Some(n) => format!(
-                "播放={} 位置={:.1} 速度={} 有画面={} 提示={:?} error={:?}",
+                "播放={} 位置={:.1} 速度={} 超分={} 有画面={} 提示={:?} error={:?}",
                 self.playing,
                 n.current(),
                 self.speed,
+                match (self.sr_on, self.sr_state, &self.sr) {
+                    (_, _, Some(Err(e))) => format!("不可用({e})"),
+                    (false, _, _) => "关".into(),
+                    (true, Some((i, o, ms)), _) => format!("{}x{}->{}x{}({ms:.2}ms)", i.0, i.1, o.0, o.1),
+                    (true, None, _) => "开(不需要)".into(),
+                },
                 self.frame.is_some(),
                 self.notice.as_ref().map(|x| &x.0),
                 self.error
@@ -516,6 +548,9 @@ impl VideoView {
         self.path = None;
         self._ticker = None;
         self.frame = None;
+        self.raw = None;
+        self.sr_state = None;
+        self.sr_target = None;
         self.playing = false;
         self.pos = 0.0;
         self.dur = None;
@@ -540,10 +575,17 @@ impl VideoView {
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(n) = &self.native else { return false };
         let mut dirty = false;
-        if let Some(f) = n.frame() {
-            self.frame = Some(f);
+        let new_frame = n.frame();
+        if let Some(f) = new_frame {
+            self.raw = Some(f);
+            self.refresh_frame();
+            dirty = true;
+        } else if self.raw.is_some() && self.wanted_target() != self.sr_target {
+            // 暂停时改了窗口大小：用原帧重新放大
+            self.refresh_frame();
             dirty = true;
         }
+        let Some(n) = &self.native else { return false };
         if let Some(at) = self.pending_seek {
             if n.status() == 1 {
                 let dur = n.duration();
@@ -639,6 +681,75 @@ impl VideoView {
         cx.notify();
     }
 
+    /// 原帧放进画面区域需要的超分输出尺寸；不需要（或关掉了、不支持）时为 None
+    fn wanted_target(&self) -> Option<(u32, u32)> {
+        if !self.sr_on || matches!(self.sr, Some(Err(_))) {
+            return None;
+        }
+        let raw = self.raw.as_ref()?;
+        let (b, scale) = self.screen.get()?;
+        let avail = ((f32::from(b.size.width) * scale) as u32, (f32::from(b.size.height) * scale) as u32);
+        superres::target_size((raw.get_width() as u32, raw.get_height() as u32), avail)
+    }
+
+    /// 根据当前设置决定显示原帧还是超分后的帧
+    fn refresh_frame(&mut self) {
+        let Some(raw) = self.raw.clone() else { return };
+        let want = self.wanted_target();
+        let target = match (self.sr_state.map(|s| s.1), want) {
+            (Some(old), Some(new)) if old != new => match self.sr_pending {
+                Some((p, t)) if p == new && t.elapsed() >= SR_RESIZE_SETTLE => Some(new),
+                Some((p, _)) if p == new => Some(old),
+                _ => {
+                    self.sr_pending = Some((new, Instant::now()));
+                    Some(old)
+                }
+            },
+            _ => want,
+        };
+        if target == want {
+            self.sr_pending = None;
+        }
+        // 还在等新尺寸稳定时记成 None，下一轮 poll 会再来检查
+        self.sr_target = if target == want { target } else { None };
+        self.sr_state = None;
+        let Some(out) = target else {
+            self.frame = Some(raw);
+            return;
+        };
+        let sr = self.sr.get_or_insert_with(SuperRes::new);
+        let result = match sr {
+            Ok(sr) => sr.process(&raw, out).map(|b| (b, sr.last_gpu_ms)),
+            Err(e) => Err(e.clone()),
+        };
+        match result {
+            Ok((b, ms)) => {
+                self.sr_state = Some(((raw.get_width() as u32, raw.get_height() as u32), out, ms));
+                self.frame = Some(b);
+            }
+            Err(e) => {
+                // 出错就退回原画面，不再尝试
+                self.sr = Some(Err(e.clone()));
+                self.notice = Some((format!("超分不可用：{e}"), Instant::now()));
+                self.frame = Some(raw);
+            }
+        }
+    }
+
+    /// S 键：开关 MetalFX 超分
+    pub fn toggle_superres(&mut self, cx: &mut Context<Self>) {
+        self.sr_on = !self.sr_on;
+        self.refresh_frame();
+        let text = match (&self.sr, self.sr_on, self.sr_state) {
+            (Some(Err(e)), _, _) => format!("超分不可用：{e}"),
+            (_, false, _) => "超分：关（原画面线性放大）".to_string(),
+            (_, true, Some((i, o, _))) => format!("超分：开　{}×{} → {}×{}（MetalFX）", i.0, i.1, o.0, o.1),
+            (_, true, None) => "超分：开（画面已经够清楚，当前不需要放大）".to_string(),
+        };
+        self.notice = Some((text, Instant::now()));
+        cx.notify();
+    }
+
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.muted = !self.muted;
         if let Some(n) = &self.native {
@@ -704,6 +815,11 @@ impl Render for VideoView {
                             v.toggle(cx);
                         }
                     }))
+                    .child({
+                        // 量出画面区域，超分按它决定放大到多大
+                        let cell = self.screen.clone();
+                        canvas(move |b, window, _| cell.set(Some((b, window.scale_factor()))), |_, _, _, _| {}).absolute().inset_0()
+                    })
                     .when_some(self.frame.clone(), |d, f| d.child(surface(f).size_full()))
                     .when_some(status, |d, s| {
                         let center = self.error.is_some();
@@ -791,6 +907,16 @@ impl Render for VideoView {
                         .child(div().flex_1())
                         .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child("空格 播放/暂停 · ← → 快退/快进 · ↑ ↓ 切换"))
                         .child(div().w(px(8.)))
+                        .child(
+                            ctl("v-sr", match (self.sr_on, self.sr_state, &self.sr) {
+                                (_, _, Some(Err(_))) => "超分 不可用".to_string(),
+                                (false, _, _) => "超分 关".to_string(),
+                                (true, Some((i, o, _)), _) => format!("超分 {:.1}×", o.0 as f64 / i.0 as f64),
+                                (true, None, _) => "超分 开".to_string(),
+                            })
+                            .when(self.sr_state.is_some(), |d| d.text_color(theme::accent()))
+                            .on_click(cx.listener(|v, _, _, cx| v.toggle_superres(cx))),
+                        )
                         .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.change_speed(0, cx))))
                         .child(
                             ctl("v-mute", if self.muted { "静音" } else { "声音" })
@@ -812,6 +938,65 @@ mod tests {
         assert_eq!(fmt_time(3725.0), "1:02:05");
         assert!(is_unsupported("a.MKV") && !is_unsupported("a.mp4"));
     }
+}
+
+/// 超分自测：播放 1 秒取一帧，分别用线性放大（gpui 本来的显示方式）和 MetalFX 放大到 `out`，
+/// 打印耗时，并把原帧和两种结果导出成 PNG 放到 `dir`
+pub fn selftest_superres(path: &Path, out: (u32, u32), dir: &Path) {
+    use crate::superres::{SuperRes, yuv_to_bgra};
+    use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
+    let Some(n) = Native::open(path) else {
+        println!("无法打开 {}", path.display());
+        return;
+    };
+    n.set_muted(true);
+    n.play(1.0);
+    let start = Instant::now();
+    let mut frame = None;
+    while start.elapsed() < Duration::from_millis(1200) || frame.is_none() {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::from_millis(15), false);
+        if let Some(f) = n.frame() {
+            frame = Some(f);
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            println!("5 秒内没取到画面");
+            return;
+        }
+    }
+    n.pause();
+    let frame = frame.unwrap();
+    let mut sr = match SuperRes::new() {
+        Ok(s) => s,
+        Err(e) => return println!("超分不可用：{e}"),
+    };
+    println!("输入 {}×{} → 输出 {}×{}", frame.get_width(), frame.get_height(), out.0, out.1);
+    let t = Instant::now();
+    let first = sr.process(&frame, out);
+    println!("第一帧（含创建 MetalFX 放大器）：{:.1?}", t.elapsed());
+    let result = match first {
+        Ok(r) => r,
+        Err(e) => return println!("失败：{e}"),
+    };
+    let (mut cpu, mut gpu) = (0.0, 0.0);
+    let runs = 60;
+    for _ in 0..runs {
+        let t = Instant::now();
+        sr.process(&frame, out).expect("处理失败");
+        cpu += t.elapsed().as_secs_f64() * 1000.0;
+        gpu += sr.last_gpu_ms;
+    }
+    println!("平均每帧：总耗时 {:.2} ms，GPU {:.2} ms（{runs} 次）", cpu / runs as f64, gpu / runs as f64);
+    let save = |name: &str, w: u32, h: u32, px: Vec<u8>| {
+        let img = image::RgbaImage::from_raw(w, h, px).expect("尺寸不对");
+        let p = dir.join(name);
+        std::fs::write(&p, imageio::encode_png(&img).expect("编码失败")).expect("写文件失败");
+        println!("已导出 {}", p.display());
+    };
+    let (w, h, px) = yuv_to_bgra(&frame);
+    save("source.png", w, h, px);
+    save("bilinear.png", out.0, out.1, sr.bilinear_rgba(&frame, out).expect("线性放大失败"));
+    let (w, h, px) = yuv_to_bgra(&result);
+    save("metalfx.png", w, h, px);
 }
 
 /// `lumen --selftest-video 路径`：不开窗口，播放几秒并打印解码结果，再取缩略图

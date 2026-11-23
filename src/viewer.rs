@@ -31,7 +31,7 @@ actions!(
     lumen,
     [
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
-        SortModified, SortSize, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash, Reveal, ToggleInfo
+        SortModified, SortSize, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash, Reveal, ToggleInfo, ToggleSuperRes
     ]
 );
 
@@ -1383,6 +1383,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ToggleMute, _, cx| v.video.update(cx, |p, cx| p.toggle_mute(cx))))
             .on_action(cx.listener(|v, _: &SpeedUp, _, cx| v.video.update(cx, |p, cx| p.change_speed(1, cx))))
             .on_action(cx.listener(|v, _: &SpeedDown, _, cx| v.video.update(cx, |p, cx| p.change_speed(-1, cx))))
+            .on_action(cx.listener(|v, _: &ToggleSuperRes, _, cx| v.video.update(cx, |p, cx| p.toggle_superres(cx))))
             .on_action(cx.listener(|v, _: &Open, _, cx| v.prompt_open(cx)))
             .on_action(cx.listener(|v, _: &Trash, _, cx| v.trash_selected(cx)))
             .on_action(cx.listener(|v, _: &UndoTrash, _, cx| v.undo_trash(cx)))

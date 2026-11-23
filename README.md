@@ -6,6 +6,17 @@
 
 缩略图缓存在 `~/Library/Caches/Lumen/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
 
+## 视频超分（MetalFX）
+
+视频分辨率比屏幕上的显示区域小时（比如在 4K / 2K 屏上看 720p、1080p），自动用 MetalFX 空间放大（`MTLFXSpatialScaler`）把画面放大到实际显示的像素尺寸，最多 3 倍；视频本来就够清楚时不处理。按 S 或点控制栏里的「超分」开关，方便对比。
+
+gpui 只能显示 420f（YUV）格式的视频帧，所以每帧先用计算着色器转成 RGB，交给 MetalFX 放大，再转回 420f。前后两次转换用的是 gpui 自己显示视频时的同一个矩阵，开关超分颜色不变。实测（M6 Mac mini）：
+
+| 放大 | 每帧总耗时 | 其中 GPU |
+|---|---|---|
+| 1280×720 → 2560×1440 | 1.9 ms | 1.4 ms |
+| 1280×720 → 3840×2160 | 1.7 ms | 1.3 ms |
+
 打开的文件夹会被监听：在 Finder 里新增、删除、改名或覆盖文件，网格会自动刷新。按 I 打开信息面板，可以看到尺寸、颜色、相机、镜头、光圈快门 ISO、GPS 坐标；视频则显示编码、帧率、码率和音频参数。
 
 ## 运行
@@ -43,6 +54,7 @@ cargo run --release -- ~/Pictures
 | 视频 | ↑ ↓ / PageUp PageDown | 上一个 / 下一个文件 |
 | 视频 | [ / ] | 减速 / 加速（0.5× ~ 3×） |
 | 视频 | M | 静音 |
+| 视频 | S | 开关 MetalFX 超分 |
 | 视频 | Esc | 回到网格 |
 | 任意 | I | 显示 / 隐藏信息面板 |
 | 任意 | ⌘⌫ | 移到废纸篓 |
@@ -58,6 +70,8 @@ cargo run --release -- ~/Pictures
 cargo run --release -- --selftest-decode a.jpg b.heic
 # 取视频缩略图并播放 3 秒，打印帧数和画面尺寸
 cargo run --release -- --selftest-video a.mp4
+# 超分自测：取一帧放大到 2560×1440，打印耗时，并导出原帧、线性放大、MetalFX 放大三张 PNG 到 /tmp/sr
+cargo run --release -- --selftest-superres a.mp4 2560 1440 /tmp/sr
 # 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
@@ -82,3 +96,4 @@ LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-act
 - [x] M2：视频播放（移植 prj22 的 AVPlayer + Metal 播放器）、竖拍视频转正、视频缩略图和时长、记住播放位置
 - [x] M3：磁盘缩略图缓存、过渡动画（缩略图淡入、进入单张放大、切换时滑动交叉淡化）、Finder「打开方式」和拖到 Dock、图标和 bundle.sh
 - [x] M4：信息面板（EXIF / 视频编码）、移到废纸篓和撤销、在 Finder 中显示、监听文件夹自动刷新、启动和翻图计时
+- [x] M5：视频 MetalFX 超分（按显示尺寸自动放大，S 键开关，改窗口大小时自动跟上）

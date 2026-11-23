@@ -11,6 +11,7 @@ mod meta;
 mod player;
 mod thumbcache;
 mod resume;
+mod superres;
 mod theme;
 mod viewer;
 mod watch;
@@ -85,6 +86,7 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
         "trash" => Box::new(Trash),
         "undo" => Box::new(UndoTrash),
         "info" => Box::new(ToggleInfo),
+        "superres" => Box::new(ToggleSuperRes),
         "wait" => return Some(Box::new(gpui::NoAction)),
         _ => return None,
     })
@@ -95,6 +97,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest-decode") {
         return selftest_decode(&args[1..]);
+    }
+    // --selftest-superres 视频 宽 高 导出目录
+    if args.len() == 5 && args[0] == "--selftest-superres" {
+        let n = |i: usize| args[i].parse::<u32>().expect("宽高要是数字");
+        return player::selftest_superres(std::path::Path::new(&args[1]), (n(2), n(3)), std::path::Path::new(&args[4]));
     }
     if args.len() == 2 && args[0] == "--selftest-video" {
         return player::selftest(std::path::Path::new(&args[1]));
@@ -177,6 +184,7 @@ fn main() {
             KeyBinding::new("escape", Back, Some("Video")),
             KeyBinding::new("enter", Back, Some("Video")),
             KeyBinding::new("m", ToggleMute, Some("Video")),
+            KeyBinding::new("s", ToggleSuperRes, Some("Video")),
             KeyBinding::new("]", SpeedUp, Some("Video")),
             KeyBinding::new("[", SpeedDown, Some("Video")),
             KeyBinding::new("f", ToggleFullscreen, Some("Video")),
@@ -209,6 +217,7 @@ fn main() {
                     MenuItem::action("实际像素", ZoomActual),
                     MenuItem::separator(),
                     MenuItem::action("显示信息", ToggleInfo),
+                    MenuItem::action("视频超分（MetalFX）", ToggleSuperRes),
                     MenuItem::action("全屏", ToggleFullscreen),
                 ],
             },
