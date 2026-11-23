@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn CGImageDestinationFinalize(dest: *const c_void) -> bool;
     static kCGImageDestinationLossyCompressionQuality: CFStringRef;
     fn CGImageSourceGetCount(src: CGImageSourceRef) -> usize;
+    fn CGImageSourceGetType(src: CGImageSourceRef) -> CFStringRef;
     fn CGImageSourceCopyPropertiesAtIndex(src: CGImageSourceRef, index: usize, options: CFDictionaryRef) -> CFDictionaryRef;
     fn CGImageSourceCreateThumbnailAtIndex(src: CGImageSourceRef, index: usize, options: CFDictionaryRef) -> CGImageRef;
     static kCGImageSourceShouldCache: CFStringRef;
@@ -228,6 +229,84 @@ fn frame_delay(d: &CFDictionary<CFString, CFType>) -> Option<f64> {
 /// 和浏览器一致：太短（≤ 10ms）的帧按 100ms 播放
 fn normalize_delay(secs: f64) -> u32 {
     if secs <= 0.011 { 100 } else { (secs * 1000.0).round() as u32 }
+}
+
+/// 图片属性（EXIF、TIFF、GPS 等），转成普通的 Rust 数据，方便格式化和测试
+#[derive(Clone, Debug, PartialEq)]
+pub enum Prop {
+    Num(f64),
+    Str(String),
+    List(Vec<Prop>),
+    Map(std::collections::BTreeMap<String, Prop>),
+}
+
+impl Prop {
+    pub fn get(&self, k: &str) -> Option<&Prop> {
+        match self {
+            Prop::Map(m) => m.get(k),
+            _ => None,
+        }
+    }
+    pub fn num(&self) -> Option<f64> {
+        match self {
+            Prop::Num(n) => Some(*n),
+            Prop::Str(s) => s.trim().parse().ok(),
+            Prop::List(l) => l.first()?.num(),
+            Prop::Map(_) => None,
+        }
+    }
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Prop::Str(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+            Prop::Num(n) => Some(if n.fract() == 0.0 { format!("{}", *n as i64) } else { format!("{n}") }),
+            Prop::List(l) => l.first()?.text(),
+            Prop::Map(_) => None,
+        }
+    }
+}
+
+fn to_prop(v: &CFType) -> Option<Prop> {
+    use core_foundation::array::CFArray;
+    if let Some(n) = v.downcast::<CFNumber>() {
+        return n.to_f64().map(Prop::Num);
+    }
+    if let Some(b) = v.downcast::<CFBoolean>() {
+        return Some(Prop::Num(if bool::from(b) { 1.0 } else { 0.0 }));
+    }
+    if let Some(s) = v.downcast::<CFString>() {
+        return Some(Prop::Str(s.to_string()));
+    }
+    if let Some(a) = v.downcast::<CFArray>() {
+        let a: CFArray<CFType> = unsafe { CFArray::wrap_under_get_rule(a.as_concrete_TypeRef()) };
+        return Some(Prop::List(a.iter().filter_map(|x| to_prop(&x)).collect()));
+    }
+    if let Some(d) = v.downcast::<CFDictionary>() {
+        let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(d.as_concrete_TypeRef()) };
+        return Some(dict_to_prop(&d));
+    }
+    None
+}
+
+fn dict_to_prop(d: &CFDictionary<CFString, CFType>) -> Prop {
+    let (keys, values) = d.get_keys_and_values();
+    let mut m = std::collections::BTreeMap::new();
+    for (k, v) in keys.into_iter().zip(values) {
+        let k = unsafe { CFString::wrap_under_get_rule(k as CFStringRef) }.to_string();
+        let v = unsafe { CFType::wrap_under_get_rule(v as _) };
+        if let Some(p) = to_prop(&v) {
+            m.insert(k, p);
+        }
+    }
+    Prop::Map(m)
+}
+
+/// 读取第一帧的全部属性和文件类型（UTI，例如 public.jpeg），不解码像素
+pub fn properties(path: &Path) -> Result<(String, Prop, usize), String> {
+    let src = Source::open(path)?;
+    let props = src.props(0).ok_or("不是图片，或格式不支持")?;
+    let uti = unsafe { CGImageSourceGetType(src.0) };
+    let uti = if uti.is_null() { String::new() } else { unsafe { CFString::wrap_under_get_rule(uti) }.to_string() };
+    Ok((uti, dict_to_prop(&props), src.count()))
 }
 
 /// 读取尺寸和帧数，不解码像素

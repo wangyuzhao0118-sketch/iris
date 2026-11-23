@@ -6,11 +6,14 @@
 mod anim;
 mod imageio;
 mod library;
+mod macos;
+mod meta;
 mod player;
 mod thumbcache;
 mod resume;
 mod theme;
 mod viewer;
+mod watch;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -79,12 +82,16 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
         "mute" => Box::new(ToggleMute),
         "speed-up" => Box::new(SpeedUp),
         "speed-down" => Box::new(SpeedDown),
+        "trash" => Box::new(Trash),
+        "undo" => Box::new(UndoTrash),
+        "info" => Box::new(ToggleInfo),
         "wait" => return Some(Box::new(gpui::NoAction)),
         _ => return None,
     })
 }
 
 fn main() {
+    viewer::START.get_or_init(Instant::now);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest-decode") {
         return selftest_decode(&args[1..]);
@@ -93,8 +100,11 @@ fn main() {
         return player::selftest(std::path::Path::new(&args[1]));
     }
     let debug_actions = args.iter().position(|a| a == "--debug-actions").and_then(|i| args.get(i + 1)).cloned();
+    // 动作间隔（毫秒），默认 800；测连续翻图时调小
+    let debug_interval: u64 =
+        args.iter().position(|a| a == "--debug-interval").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(800);
     let open: Option<PathBuf> =
-        args.iter().enumerate().find(|(i, a)| !a.starts_with('-') && (*i == 0 || args[i - 1] != "--debug-actions")).map(|(_, a)| PathBuf::from(a));
+        args.iter().enumerate().find(|(i, a)| !a.starts_with('-') && (*i == 0 || !args[i - 1].starts_with("--debug-"))).map(|(_, a)| PathBuf::from(a));
 
     // 启动几秒后在后台检查缩略图缓存大小，超了就删掉最久没用的
     std::thread::spawn(|| {
@@ -119,6 +129,9 @@ fn main() {
             KeyBinding::new("cmd-1", SortName, None),
             KeyBinding::new("cmd-2", SortModified, None),
             KeyBinding::new("cmd-3", SortSize, None),
+            KeyBinding::new("cmd-backspace", Trash, None),
+            KeyBinding::new("cmd-z", UndoTrash, None),
+            KeyBinding::new("cmd-r", Reveal, None),
             // 网格
             KeyBinding::new("left", Prev, Some("Grid")),
             KeyBinding::new("right", Next, Some("Grid")),
@@ -129,6 +142,9 @@ fn main() {
             KeyBinding::new("enter", Enter, Some("Grid")),
             KeyBinding::new("space", Enter, Some("Grid")),
             KeyBinding::new("f", ToggleFullscreen, Some("Grid")),
+            KeyBinding::new("i", ToggleInfo, Some("Grid")),
+            KeyBinding::new("i", ToggleInfo, Some("Single")),
+            KeyBinding::new("i", ToggleInfo, Some("Video")),
             // 单张
             KeyBinding::new("left", Prev, Some("Single")),
             KeyBinding::new("right", Next, Some("Single")),
@@ -170,7 +186,16 @@ fn main() {
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.set_menus(vec![
             Menu { name: "Lumen".into(), items: vec![MenuItem::action("退出 Lumen", Quit)] },
-            Menu { name: "文件".into(), items: vec![MenuItem::action("打开…", Open)] },
+            Menu {
+                name: "文件".into(),
+                items: vec![
+                    MenuItem::action("打开…", Open),
+                    MenuItem::action("在 Finder 中显示", Reveal),
+                    MenuItem::separator(),
+                    MenuItem::action("移到废纸篓", Trash),
+                    MenuItem::action("撤销移到废纸篓", UndoTrash),
+                ],
+            },
             Menu {
                 name: "显示".into(),
                 items: vec![
@@ -183,6 +208,7 @@ fn main() {
                     MenuItem::action("适应窗口", ZoomFit),
                     MenuItem::action("实际像素", ZoomActual),
                     MenuItem::separator(),
+                    MenuItem::action("显示信息", ToggleInfo),
                     MenuItem::action("全屏", ToggleFullscreen),
                 ],
             },
@@ -233,14 +259,14 @@ fn main() {
         if let Some(list) = debug_actions.clone() {
             cx.spawn(async move |cx| {
                 for name in list.split(',') {
-                    cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(debug_interval)).await;
                     let Some(action) = debug_action(name.trim()) else {
                         eprintln!("未知动作：{name}");
                         continue;
                     };
                     window.update(cx, |_, window, cx| window.dispatch_action(action, cx)).ok();
                     // 等动作处理完再打印状态
-                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(300.min(debug_interval / 2))).await;
                     let state = window.update(cx, |v, _, cx| v.debug_state(cx)).unwrap_or_default();
                     eprintln!("debug-action {name}: {state}");
                 }

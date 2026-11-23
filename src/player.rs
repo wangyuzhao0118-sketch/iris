@@ -52,12 +52,29 @@ struct CGSize {
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
     static AVMediaTypeVideo: Id;
+    static AVMediaTypeAudio: Id;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AudioStreamBasicDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     fn CMTimeGetSeconds(time: CMTime) -> f64;
     fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime;
+    fn CMFormatDescriptionGetMediaSubType(desc: *const c_void) -> u32;
+    fn CMAudioFormatDescriptionGetStreamBasicDescription(desc: *const c_void) -> *const AudioStreamBasicDescription;
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -88,6 +105,85 @@ fn seconds(t: CMTime) -> Option<f64> {
 unsafe fn nsstring(s: &str) -> Id {
     let c = CString::new(s.replace('\0', "")).unwrap_or_default();
     unsafe { msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()] }
+}
+
+/// 视频文件的信息（信息面板用）
+#[derive(Clone, Debug, Default)]
+pub struct VideoMeta {
+    pub duration: Option<f64>,
+    /// 编码（FourCC，例如 avc1、hvc1）、画面尺寸（已按旋转转正）、帧率、码率（bit/s）
+    pub video: Option<(u32, u32, u32, f32, f32)>,
+    /// 编码（FourCC）、采样率、声道数、码率（bit/s）
+    pub audio: Option<(u32, f64, u32, f32)>,
+    /// 通用元数据：make、model、software、creationDate、location 等
+    pub tags: Vec<(String, String)>,
+}
+
+unsafe fn ns_to_string(s: Id) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    let p: *const c_char = unsafe { msg_send![s, UTF8String] };
+    if p.is_null() { None } else { Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()) }
+}
+
+unsafe fn first_track(asset: Id, kind: Id) -> Option<Id> {
+    unsafe {
+        let tracks: Id = msg_send![asset, tracksWithMediaType: kind];
+        let n: usize = msg_send![tracks, count];
+        if n == 0 { None } else { Some(msg_send![tracks, objectAtIndex: 0usize]) }
+    }
+}
+
+unsafe fn first_format(track: Id) -> Option<*const c_void> {
+    unsafe {
+        let descs: Id = msg_send![track, formatDescriptions];
+        let n: usize = msg_send![descs, count];
+        if n == 0 { None } else { Some(msg_send![descs, objectAtIndex: 0usize]) }
+    }
+}
+
+/// 读取视频信息；可以在后台线程调用
+pub fn video_meta(path: &Path) -> Result<VideoMeta, String> {
+    unsafe {
+        let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+        let asset = asset_for(path);
+        let result = if asset.is_null() {
+            Err("无法读取文件".to_string())
+        } else {
+            let mut m = VideoMeta { duration: seconds(msg_send![asset, duration]), ..Default::default() };
+            if let Some(t) = first_track(asset, AVMediaTypeVideo) {
+                let size: CGSize = msg_send![t, naturalSize];
+                let tf: CGAffineTransform = msg_send![t, preferredTransform];
+                let (w, h) = (size.width.abs().round() as u32, size.height.abs().round() as u32);
+                // 旋转了 90°：宽高互换
+                let (w, h) = if tf.a.abs() < 0.5 && tf.b.abs() > 0.5 { (h, w) } else { (w, h) };
+                let fps: f32 = msg_send![t, nominalFrameRate];
+                let rate: f32 = msg_send![t, estimatedDataRate];
+                let codec = first_format(t).map(|d| CMFormatDescriptionGetMediaSubType(d)).unwrap_or(0);
+                m.video = Some((codec, w, h, fps, rate));
+            }
+            if let Some(t) = first_track(asset, AVMediaTypeAudio) {
+                let rate: f32 = msg_send![t, estimatedDataRate];
+                let asbd = first_format(t).map(|d| CMAudioFormatDescriptionGetStreamBasicDescription(d)).filter(|p| !p.is_null()).map(|p| *p);
+                let a = asbd.unwrap_or_default();
+                m.audio = Some((a.format_id, a.sample_rate, a.channels_per_frame, rate));
+            }
+            let items: Id = msg_send![asset, commonMetadata];
+            let n: usize = msg_send![items, count];
+            for i in 0..n {
+                let item: Id = msg_send![items, objectAtIndex: i];
+                let k = ns_to_string(msg_send![item, commonKey]);
+                let v = ns_to_string(msg_send![item, stringValue]);
+                if let (Some(k), Some(v)) = (k, v) {
+                    m.tags.push((k, v));
+                }
+            }
+            Ok(m)
+        };
+        let _: () = msg_send![pool, drain];
+        result
+    }
 }
 
 /// 本地文件 → AVURLAsset（autorelease）

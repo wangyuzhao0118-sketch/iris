@@ -6,6 +6,8 @@
 
 缩略图缓存在 `~/Library/Caches/Lumen/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
 
+打开的文件夹会被监听：在 Finder 里新增、删除、改名或覆盖文件，网格会自动刷新。按 I 打开信息面板，可以看到尺寸、颜色、相机、镜头、光圈快门 ISO、GPS 坐标；视频则显示编码、帧率、码率和音频参数。
+
 ## 运行
 
 ```bash
@@ -42,6 +44,10 @@ cargo run --release -- ~/Pictures
 | 视频 | [ / ] | 减速 / 加速（0.5× ~ 3×） |
 | 视频 | M | 静音 |
 | 视频 | Esc | 回到网格 |
+| 任意 | I | 显示 / 隐藏信息面板 |
+| 任意 | ⌘⌫ | 移到废纸篓 |
+| 任意 | ⌘Z | 撤销移到废纸篓（放回原处） |
+| 任意 | ⌘R | 在 Finder 中显示 |
 | 任意 | ⌘O | 打开文件或文件夹 |
 | 任意 | F / ⌃⌘F | 全屏 |
 
@@ -56,10 +62,23 @@ cargo run --release -- --selftest-video a.mp4
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
 LUMEN_SLOW_ANIM=8 LUMEN_CACHE_DIR=/tmp/lumen-cache cargo run --release -- ~/Pictures
+# 打印启动、扫描和每次翻图的耗时；--debug-interval 调小动作间隔，模拟按住方向键
+LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-actions enter,next,next,next
 ```
+
+## 性能（M6 Mac mini，40 张 6000×4000 JPEG）
+
+| 项目 | 结果 |
+|---|---|
+| 启动到第一帧 | 约 150 ms（从 `open` 命令算起 190～330 ms） |
+| 扫描文件夹完成 | 约 175～230 ms |
+| 翻图：处理按键 | 约 0.01 ms |
+| 翻图：render | 约 0.5 ms |
+| 翻图：按键到画出 | 一般约 9 ms（一帧以内），刚开始几次 12～18 ms |
 
 ## 进度
 
 - [x] M1：打开文件夹、缩略图网格、单张看图（缩放、平移、切换、预加载、GIF 动图）
 - [x] M2：视频播放（移植 prj22 的 AVPlayer + Metal 播放器）、竖拍视频转正、视频缩略图和时长、记住播放位置
 - [x] M3：磁盘缩略图缓存、过渡动画（缩略图淡入、进入单张放大、切换时滑动交叉淡化）、Finder「打开方式」和拖到 Dock、图标和 bundle.sh
+- [x] M4：信息面板（EXIF / 视频编码）、移到废纸篓和撤销、在 Finder 中显示、监听文件夹自动刷新、启动和翻图计时
