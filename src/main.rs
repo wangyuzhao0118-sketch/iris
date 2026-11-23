@@ -60,6 +60,48 @@ fn selftest_decode(paths: &[String]) {
     }
 }
 
+/// 图片超分自测：把图缩小 `factor` 倍，再分别用线性插值和 MetalFX 放大回来，和原图比 PSNR，
+/// 并把中间一块导出成 PNG（原图 / 线性 / MetalFX）放到 `dir`
+fn selftest_superres_image(path: &std::path::Path, factor: f32, dir: &std::path::Path) {
+    let reference = match imageio::decode(path, 2400, false) {
+        Ok(d) => d.frames.into_iter().next().unwrap().into_buffer(),
+        Err(e) => return println!("解码失败：{e}"),
+    };
+    let (rw, rh) = reference.dimensions();
+    let small_px = (rw.max(rh) as f32 / factor).round() as u32;
+    let small = imageio::decode(path, small_px, false).unwrap().frames.into_iter().next().unwrap().into_buffer();
+    let (sw, sh) = small.dimensions();
+    println!("原图 {rw}×{rh}，缩小到 {sw}×{sh}，再放大 {factor} 倍比较");
+    let mut up = match superres::ImageUpscaler::new() {
+        Ok(u) => u,
+        Err(e) => return println!("超分不可用：{e}"),
+    };
+    let t = Instant::now();
+    let fx = up.upscale(small.as_raw(), sw, (0, 0, sw, sh), (rw, rh)).expect("超分失败");
+    println!("MetalFX：总 {:.1?}（含创建放大器），GPU {:.2} ms", t.elapsed(), up.last_gpu_ms);
+    let fx = image::RgbaImage::from_raw(rw, rh, fx).unwrap();
+    let lin = image::imageops::resize(&small, rw, rh, image::imageops::FilterType::Triangle);
+    let psnr = |a: &image::RgbaImage| {
+        let mse: f64 = a
+            .as_raw()
+            .chunks_exact(4)
+            .zip(reference.as_raw().chunks_exact(4))
+            .map(|(p, q)| (0..3).map(|i| (p[i] as f64 - q[i] as f64).powi(2)).sum::<f64>())
+            .sum::<f64>()
+            / (rw as f64 * rh as f64 * 3.0);
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    };
+    println!("PSNR（越高越接近原图）：线性 {:.2} dB，MetalFX {:.2} dB", psnr(&lin), psnr(&fx));
+    let (cw, ch) = (rw / 3, rh / 3);
+    let (x, y) = ((rw - cw) / 2, (rh - ch) / 2);
+    for (name, img) in [("reference", &reference), ("bilinear", &lin), ("metalfx", &fx)] {
+        let crop = image::imageops::crop_imm(img, x, y, cw, ch).to_image();
+        let p = dir.join(format!("{name}.png"));
+        std::fs::write(&p, imageio::encode_png(&crop).unwrap()).unwrap();
+        println!("已导出 {}", p.display());
+    }
+}
+
 fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
     Some(match name {
         "prev" => Box::new(Prev),
@@ -97,6 +139,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest-decode") {
         return selftest_decode(&args[1..]);
+    }
+    // --selftest-superres-image 图片 倍数 导出目录
+    if args.len() == 4 && args[0] == "--selftest-superres-image" {
+        return selftest_superres_image(std::path::Path::new(&args[1]), args[2].parse().expect("倍数要是数字"), std::path::Path::new(&args[3]));
     }
     // --selftest-superres 视频 宽 高 导出目录
     if args.len() == 5 && args[0] == "--selftest-superres" {
@@ -170,6 +216,7 @@ fn main() {
             KeyBinding::new("0", ZoomFit, Some("Single")),
             KeyBinding::new("1", ZoomActual, Some("Single")),
             KeyBinding::new("f", ToggleFullscreen, Some("Single")),
+            KeyBinding::new("s", ToggleSuperRes, Some("Single")),
             // 视频：← → 快退快进，↑ ↓ 切换文件
             KeyBinding::new("space", PlayPause, Some("Video")),
             KeyBinding::new("k", PlayPause, Some("Video")),
@@ -217,7 +264,7 @@ fn main() {
                     MenuItem::action("实际像素", ZoomActual),
                     MenuItem::separator(),
                     MenuItem::action("显示信息", ToggleInfo),
-                    MenuItem::action("视频超分（MetalFX）", ToggleSuperRes),
+                    MenuItem::action("超分（MetalFX）", ToggleSuperRes),
                     MenuItem::action("全屏", ToggleFullscreen),
                 ],
             },

@@ -6,7 +6,7 @@
 
 缩略图缓存在 `~/Library/Caches/Lumen/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
 
-## 视频超分（MetalFX）
+## 超分（MetalFX）
 
 视频分辨率比屏幕上的显示区域小时（比如在 4K / 2K 屏上看 720p、1080p），自动用 MetalFX 空间放大（`MTLFXSpatialScaler`）把画面放大到实际显示的像素尺寸，最多 3 倍；视频本来就够清楚时不处理。按 S 或点控制栏里的「超分」开关，方便对比。
 
@@ -16,6 +16,17 @@ gpui 只能显示 420f（YUV）格式的视频帧，所以每帧先用计算着�
 |---|---|---|
 | 1280×720 → 2560×1440 | 1.9 ms | 1.4 ms |
 | 1280×720 → 3840×2160 | 1.7 ms | 1.3 ms |
+
+图片也一样：单张查看时放大超过 115%，原图像素已经不够填满屏幕像素，停止缩放或平移约 150 ms 后，把当前看得见的那一块用 MetalFX 放大到屏幕像素尺寸（最多 3 倍），盖在原图上面；继续缩放、平移或切换图片时先退回普通显示，停下后再算。GIF 动图和带透明的图片不处理。S 键同样可以开关，状态栏显示「超分」表示正在生效。一块 2000×1600 左右的区域约 12～30 ms（GPU 部分约 1.4 ms，其余是上传和读回）。
+
+用系统壁纸 DefaultAerial.jpg 测：先缩小再放大回原尺寸，和原图比 PSNR（越高越接近原图）：
+
+| 放大 | 线性插值 | MetalFX |
+|---|---|---|
+| 2 倍 | 34.22 dB | 35.09 dB |
+| 3 倍 | 31.09 dB | 31.53 dB |
+
+肉眼看 MetalFX 的山脊、水面边缘明显更锐利，代价是边缘偶尔有一点点振铃。
 
 打开的文件夹会被监听：在 Finder 里新增、删除、改名或覆盖文件，网格会自动刷新。按 I 打开信息面板，可以看到尺寸、颜色、相机、镜头、光圈快门 ISO、GPS 坐标；视频则显示编码、帧率、码率和音频参数。
 
@@ -49,6 +60,7 @@ cargo run --release -- ~/Pictures
 | 单张 | 滚轮，或 ⌘ + 触控板滚动 | 以光标为中心缩放 |
 | 单张 | 拖拽，或触控板滚动 | 放大后平移 |
 | 单张 | 双击 | 在适应窗口和实际像素之间切换 |
+| 单张 | S | 开关 MetalFX 超分（放大超过 115% 时生效） |
 | 视频 | 空格 / K / 单击画面 | 播放 / 暂停 |
 | 视频 | ← → | 快退 / 快进 5 秒 |
 | 视频 | ↑ ↓ / PageUp PageDown | 上一个 / 下一个文件 |
@@ -72,6 +84,8 @@ cargo run --release -- --selftest-decode a.jpg b.heic
 cargo run --release -- --selftest-video a.mp4
 # 超分自测：取一帧放大到 2560×1440，打印耗时，并导出原帧、线性放大、MetalFX 放大三张 PNG 到 /tmp/sr
 cargo run --release -- --selftest-superres a.mp4 2560 1440 /tmp/sr
+# 图片超分自测：先缩小 3 倍再放大回来，打印线性插值和 MetalFX 相对原图的 PSNR，并导出中间一块的对比图
+cargo run --release -- --selftest-superres-image a.jpg 3 /tmp/isr
 # 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
@@ -97,3 +111,4 @@ LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-act
 - [x] M3：磁盘缩略图缓存、过渡动画（缩略图淡入、进入单张放大、切换时滑动交叉淡化）、Finder「打开方式」和拖到 Dock、图标和 bundle.sh
 - [x] M4：信息面板（EXIF / 视频编码）、移到废纸篓和撤销、在 Finder 中显示、监听文件夹自动刷新、启动和翻图计时
 - [x] M5：视频 MetalFX 超分（按显示尺寸自动放大，S 键开关，改窗口大小时自动跟上）
+- [x] M6：图片 MetalFX 超分（放大查看时只处理看得见的区域，停下后自动变清晰）

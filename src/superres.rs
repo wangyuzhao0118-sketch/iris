@@ -1,5 +1,5 @@
 #![allow(unexpected_cfgs)] // objc 0.2 的宏会触发这个警告
-//! 视频超分：用 MetalFX 空间放大（MTLFXSpatialScaler）把画面放大到屏幕上实际显示的像素尺寸。
+//! 超分（视频和图片）：用 MetalFX 空间放大（MTLFXSpatialScaler）把画面放大到屏幕上实际显示的像素尺寸。
 //!
 //! gpui 的 surface 只能显示 '420f'（YUV 双平面）格式，而 MetalFX 处理的是 RGB，所以每帧走三步：
 //! 1. 计算着色器把 420f 转成 RGB（和 gpui 显示视频时用同一个 BT.601 全范围矩阵，开关超分颜色不变）
@@ -309,6 +309,142 @@ fn owned_texture(cv: &CVMetalTexture) -> Result<Texture, String> {
     }
 }
 
+// ------------------------------------------------------------------ 图片
+
+/// 图片超分：把图片里看得见的一块（BGRA）用 MetalFX 放大。在后台线程用，全局一份（见 `image_upscaler`）
+pub struct ImageUpscaler {
+    device: Device,
+    queue: CommandQueue,
+    stage: Option<ImageStage>,
+    pub last_gpu_ms: f64,
+}
+
+struct ImageStage {
+    key: (u32, u32, u32, u32),
+    scaler: Id,
+    color: Texture,
+    output: Texture,
+}
+
+impl Drop for ImageStage {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send![self.scaler, release];
+        }
+    }
+}
+
+// MetalFX 放大器只在持有锁时使用，不会被两个线程同时用
+unsafe impl Send for ImageUpscaler {}
+
+/// 全局的图片放大器；第一次用到时创建，设备不支持时里面是错误原因
+pub fn image_upscaler() -> &'static std::sync::Mutex<Option<Result<ImageUpscaler, String>>> {
+    static U: std::sync::OnceLock<std::sync::Mutex<Option<Result<ImageUpscaler, String>>>> = std::sync::OnceLock::new();
+    U.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 新建一个 MetalFX 空间放大器（BGRA8 进、BGRA8 出）
+unsafe fn new_scaler(device: &Device, iw: u32, ih: u32, ow: u32, oh: u32) -> Result<Id, String> {
+    unsafe {
+        let desc: Id = msg_send![class!(MTLFXSpatialScalerDescriptor), new];
+        let _: () = msg_send![desc, setInputWidth: iw as usize];
+        let _: () = msg_send![desc, setInputHeight: ih as usize];
+        let _: () = msg_send![desc, setOutputWidth: ow as usize];
+        let _: () = msg_send![desc, setOutputHeight: oh as usize];
+        let _: () = msg_send![desc, setColorTextureFormat: MTLPixelFormat::BGRA8Unorm];
+        let _: () = msg_send![desc, setOutputTextureFormat: MTLPixelFormat::BGRA8Unorm];
+        let _: () = msg_send![desc, setColorProcessingMode: 0isize];
+        let scaler: Id = msg_send![desc, newSpatialScalerWithDevice: device.as_ptr() as Id];
+        let _: () = msg_send![desc, release];
+        if scaler.is_null() { Err(format!("创建 MetalFX 放大器失败（{iw}×{ih} → {ow}×{oh}）")) } else { Ok(scaler) }
+    }
+}
+
+impl ImageUpscaler {
+    pub fn new() -> Result<ImageUpscaler, String> {
+        let device = Device::system_default().ok_or("没有 Metal 设备")?;
+        let supported: BOOL = unsafe { msg_send![class!(MTLFXSpatialScalerDescriptor), supportsDevice: device.as_ptr() as Id] };
+        if supported == NO {
+            return Err("这台设备不支持 MetalFX 空间放大".into());
+        }
+        Ok(ImageUpscaler { queue: device.new_command_queue(), device, stage: None, last_gpu_ms: 0.0 })
+    }
+
+    /// `src` 是整张图的 BGRA（每行 `src_w * 4` 字节），把其中 `crop`（x, y, 宽, 高）放大到 `out`，返回 BGRA
+    pub fn upscale(&mut self, src: &[u8], src_w: u32, crop: (u32, u32, u32, u32), out: (u32, u32)) -> Result<Vec<u8>, String> {
+        let (cx0, cy0, cw, ch) = crop;
+        let (ow, oh) = out;
+        if cw == 0 || ch == 0 || ow == 0 || oh == 0 {
+            return Err("尺寸为 0".into());
+        }
+        let need = ((cy0 + ch - 1) as usize * src_w as usize + (cx0 + cw) as usize) * 4;
+        if cx0 + cw > src_w || src.len() < need {
+            return Err("裁剪区域超出图片".into());
+        }
+        let key = (cw, ch, ow, oh);
+        if self.stage.as_ref().is_none_or(|s| s.key != key) {
+            self.stage = None;
+            let scaler = unsafe { new_scaler(&self.device, cw, ch, ow, oh)? };
+            let (cu, ou): (u64, u64) = unsafe { (msg_send![scaler, colorTextureUsage], msg_send![scaler, outputTextureUsage]) };
+            let color = self.device.new_texture(&tex_desc(
+                MTLPixelFormat::BGRA8Unorm,
+                cw,
+                ch,
+                MTLTextureUsage::from_bits_truncate(cu),
+                MTLStorageMode::Shared,
+            ));
+            let output = self.device.new_texture(&tex_desc(
+                MTLPixelFormat::BGRA8Unorm,
+                ow,
+                oh,
+                MTLTextureUsage::from_bits_truncate(ou) | MTLTextureUsage::ShaderRead,
+                MTLStorageMode::Shared,
+            ));
+            unsafe {
+                let _: () = msg_send![scaler, setColorTexture: color.as_ptr() as Id];
+                let _: () = msg_send![scaler, setOutputTexture: output.as_ptr() as Id];
+                let _: () = msg_send![scaler, setInputContentWidth: cw as usize];
+                let _: () = msg_send![scaler, setInputContentHeight: ch as usize];
+            }
+            self.stage = Some(ImageStage { key, scaler, color, output });
+        }
+        let stage = self.stage.as_ref().unwrap();
+        let offset = (cy0 as usize * src_w as usize + cx0 as usize) * 4;
+        stage.color.replace_region(
+            metal::MTLRegion::new_2d(0, 0, cw as u64, ch as u64),
+            0,
+            src[offset..].as_ptr() as *const c_void,
+            (src_w * 4) as u64,
+        );
+        let cb = self.queue.new_command_buffer();
+        unsafe {
+            let _: () = msg_send![stage.scaler, encodeToCommandBuffer: cb.as_ptr() as Id];
+        }
+        cb.commit();
+        cb.wait_until_completed();
+        self.last_gpu_ms = gpu_ms(cb.as_ptr() as Id);
+        let status: u64 = unsafe { msg_send![cb.as_ptr() as Id, status] };
+        if status != 4 {
+            return Err(format!("GPU 处理失败（状态 {status}）"));
+        }
+        let mut px = read_texture(&stage.output, out);
+        // 只处理不透明的图，alpha 直接设成不透明
+        for a in px.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+        Ok(px)
+    }
+}
+
+/// 图片超分的输出尺寸：按放大倍数（屏幕像素 / 图片像素）算，最多 MAX_SCALE 倍；不值得时返回 None
+pub fn image_target(crop: (u32, u32), magnify: f32) -> Option<(u32, u32)> {
+    if (magnify as f64) < MIN_SCALE || crop.0 == 0 || crop.1 == 0 {
+        return None;
+    }
+    let s = (magnify as f64).min(MAX_SCALE);
+    Some((((crop.0 as f64) * s).round() as u32, ((crop.1 as f64) * s).round() as u32))
+}
+
 fn gpu_ms(cb: Id) -> f64 {
     unsafe {
         let start: f64 = msg_send![cb, GPUStartTime];
@@ -386,6 +522,37 @@ pub fn yuv_to_bgra(pb: &CVPixelBuffer) -> (u32, u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_sizes() {
+        assert_eq!(image_target((100, 50), 1.1), None);
+        assert_eq!(image_target((100, 50), 2.0), Some((200, 100)));
+        assert_eq!(image_target((100, 50), 8.0), Some((300, 150)));
+    }
+
+    /// 放大一张左黑右白的图：尺寸对、颜色没跑偏、边界两侧仍然是黑和白
+    #[test]
+    fn upscale_image() {
+        let Ok(mut up) = ImageUpscaler::new() else { return };
+        let (w, h) = (64u32, 32u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 32 { 0 } else { 255 };
+                let o = ((y * w + x) * 4) as usize;
+                src[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        // 只取中间 32×16 的一块，放大 2 倍
+        let out = up.upscale(&src, w, (16, 8, 32, 16), (64, 32)).unwrap();
+        assert_eq!(out.len(), 64 * 32 * 4);
+        let px = |x: usize, y: usize| &out[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+        assert!(px(2, 16)[0] < 20 && px(61, 16)[0] > 235, "{:?} {:?}", px(2, 16), px(61, 16));
+        assert_eq!(px(61, 16)[3], 255);
+        // 再用同样的尺寸处理一次（复用放大器）
+        up.upscale(&src, w, (0, 0, 32, 16), (64, 32)).unwrap();
+        assert!(up.upscale(&src, w, (40, 0, 32, 16), (64, 32)).is_err(), "越界要报错");
+    }
 
     #[test]
     fn sizes() {

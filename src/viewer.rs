@@ -24,6 +24,7 @@ use crate::macos;
 use crate::meta;
 use crate::player::{self, VideoView, fmt_time};
 use crate::theme;
+use crate::superres;
 use crate::thumbcache;
 use crate::watch;
 
@@ -73,6 +74,26 @@ fn since_start() -> f64 {
 
 /// 信息面板宽度
 const INFO_W: f32 = 300.;
+/// 图片超分：缩放 / 平移停下这么久之后再算
+const SHARP_DELAY_MS: u64 = 150;
+
+/// 图片超分请求：文件、解码图（用指针区分）、裁剪区域（解码图像素）、输出尺寸
+#[derive(Clone, PartialEq, Debug)]
+struct SharpKey {
+    path: PathBuf,
+    img: usize,
+    crop: (u32, u32, u32, u32),
+    out: (u32, u32),
+}
+
+/// 图片超分结果：文件、裁剪区域占整张图的比例（x, y, 宽, 高）、放大后的图、GPU 耗时
+struct Sharp {
+    path: PathBuf,
+    frac: [f32; 4],
+    img: Arc<RenderImage>,
+    gpu_ms: f64,
+}
+
 /// 底部提示显示多久
 const NOTICE_MS: u64 = 3000;
 
@@ -144,6 +165,12 @@ pub struct Viewer {
     _rescan: Option<Task<()>>,
     /// 监听当前文件夹的变化；换文件夹时丢掉旧的
     _watch: Option<(watch::Watcher, Task<()>)>,
+    /// MetalFX 超分开关（S 键），图片和视频共用
+    sr_on: bool,
+    /// 图片超分：当前显示的结果、想要的请求、正在等待 / 计算的任务
+    sharp: Option<Sharp>,
+    sharp_want: Option<SharpKey>,
+    _sharp_task: Option<Task<()>>,
     /// 计时调试：是否画过第一帧；翻图的开始时刻
     first_frame_done: bool,
     flip_at: Option<Instant>,
@@ -194,6 +221,10 @@ impl Viewer {
             _scan: None,
             _rescan: None,
             _watch: None,
+            sr_on: true,
+            sharp: None,
+            sharp_want: None,
+            _sharp_task: None,
             first_frame_done: false,
             flip_at: None,
         }
@@ -204,7 +235,15 @@ impl Viewer {
         let name = self.entries.get(self.selected).map(|e| e.name.as_str()).unwrap_or("-");
         let v = self.video.read(cx);
         let ready = self.thumbs.values().filter(|t| matches!(t, Thumb::Ready { .. })).count();
-        format!("mode={:?} n={} selected={} {name} zoom={:?} thumbs={ready} video={}", self.mode, self.entries.len(), self.selected, self.zoom, v.debug_state())
+        let sharp = self.sharp.as_ref().map(|s| format!("{:.2?}", s.frac)).unwrap_or_else(|| "无".into());
+        format!(
+            "mode={:?} n={} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            self.mode,
+            self.entries.len(),
+            self.selected,
+            self.zoom,
+            v.debug_state()
+        )
     }
 
     fn current_is_video(&self) -> bool {
@@ -545,6 +584,147 @@ impl Viewer {
                     .child(button("info-close".into(), "关闭", false).on_click(cx.listener(|v, _, _, cx| v.toggle_info(cx)))),
             )
             .child(body)
+    }
+
+    /// S 键：开关超分。视频立即生效；图片在放大超过 1.15 倍时生效
+    fn toggle_superres(&mut self, cx: &mut Context<Self>) {
+        self.sr_on = !self.sr_on;
+        let on = self.sr_on;
+        self.video.update(cx, |p, cx| p.set_superres(on, cx));
+        if !self.current_is_video() {
+            self.show_notice(if on { "超分：开（放大到超过 115% 时用 MetalFX 处理看得见的部分）" } else { "超分：关" }, cx);
+        }
+        cx.notify();
+    }
+
+    /// 现在应该做的图片超分：放大后图片的每个像素在屏幕上超过 1.15 个像素时，处理屏幕上看得见的那一块
+    fn sharp_request(&self) -> Option<(SharpKey, Arc<RenderImage>, (u32, u32))> {
+        if !self.sr_on || self.mode != Mode::Single {
+            return None;
+        }
+        let e = self.entries.get(self.selected)?;
+        let Some(Big::Ready { img, .. }) = self.big.get(&e.path) else { return None };
+        // 动图每帧都在变，不处理
+        if img.frame_count() > 1 {
+            return None;
+        }
+        let dec = img.size(0);
+        let (dw, dh) = (dec.width.0.max(1) as u32, dec.height.0.max(1) as u32);
+        let (_, b) = self.shown_image()?;
+        let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
+        if bw <= 0. || bh <= 0. {
+            return None;
+        }
+        let magnify = bw * self.scale_factor / dw as f32;
+        // 看得见的部分占整张图的比例
+        let (sw, sh) = (f32::from(self.stage.width), f32::from(self.stage.height));
+        let (ox, oy) = (f32::from(b.origin.x), f32::from(b.origin.y));
+        let fx0 = (-ox / bw).clamp(0., 1.);
+        let fx1 = ((sw - ox) / bw).clamp(0., 1.);
+        let fy0 = (-oy / bh).clamp(0., 1.);
+        let fy1 = ((sh - oy) / bh).clamp(0., 1.);
+        let x0 = (fx0 * dw as f32).floor() as u32;
+        let x1 = ((fx1 * dw as f32).ceil() as u32).min(dw);
+        let y0 = (fy0 * dh as f32).floor() as u32;
+        let y1 = ((fy1 * dh as f32).ceil() as u32).min(dh);
+        if x1 <= x0 + 1 || y1 <= y0 + 1 {
+            return None;
+        }
+        let crop = (x0, y0, x1 - x0, y1 - y0);
+        let out = superres::image_target((crop.2, crop.3), magnify)?;
+        let key = SharpKey { path: e.path.clone(), img: Arc::as_ptr(img) as usize, crop, out };
+        Some((key, img.clone(), (dw, dh)))
+    }
+
+    fn clear_sharp(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.sharp.take() {
+            cx.drop_image(s.img, None);
+        }
+    }
+
+    /// 每次渲染时检查：看得见的区域或放大倍数变了，就在停下一会儿之后重新超分
+    fn update_sharp(&mut self, cx: &mut Context<Self>) {
+        let req = self.sharp_request();
+        let key = req.as_ref().map(|r| r.0.clone());
+        // 换了图（或者关掉了）：旧结果不能再显示
+        if self.sharp.as_ref().is_some_and(|s| key.as_ref().is_none_or(|k| k.path != s.path)) {
+            self.clear_sharp(cx);
+        }
+        if key == self.sharp_want {
+            return;
+        }
+        self.sharp_want = key;
+        let Some((key, img, dec)) = req else {
+            self._sharp_task = None;
+            return;
+        };
+        self._sharp_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(SHARP_DELAY_MS)).await;
+            let k = key.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = img.as_bytes(0).ok_or("取不到像素")?;
+                    let (x0, y0, w, h) = k.crop;
+                    // 有透明的图不处理（MetalFX 不管 alpha）
+                    let stride = dec.0 as usize * 4;
+                    let opaque = (y0..y0 + h).all(|y| {
+                        let row = &bytes[y as usize * stride + x0 as usize * 4..y as usize * stride + (x0 + w) as usize * 4];
+                        row.iter().skip(3).step_by(4).all(|a| *a == 255)
+                    });
+                    if !opaque {
+                        return Err("图片有透明部分".to_string());
+                    }
+                    let mut guard = superres::image_upscaler().lock().map_err(|_| "锁失败".to_string())?;
+                    match guard.get_or_insert_with(superres::ImageUpscaler::new) {
+                        Ok(up) => {
+                            let t = Instant::now();
+                            let px = up.upscale(bytes, dec.0, k.crop, k.out)?;
+                            Ok((px, up.last_gpu_ms, t.elapsed()))
+                        }
+                        Err(e) => Err(e.clone()),
+                    }
+                })
+                .await;
+            this.update(cx, |v, cx| {
+                // 等待期间又动了：这个结果已经过时
+                if v.sharp_want.as_ref() != Some(&key) {
+                    return;
+                }
+                match res {
+                    Ok((px, gpu_ms, took)) => {
+                        let Some(buf) = image::RgbaImage::from_raw(key.out.0, key.out.1, px) else { return };
+                        if timing() {
+                            eprintln!(
+                                "timing sharp: {}×{} → {}×{}，总 {:.1} ms，GPU {gpu_ms:.2} ms",
+                                key.crop.2, key.crop.3, key.out.0, key.out.1, took.as_secs_f64() * 1000.0
+                            );
+                        }
+                        let frac = [
+                            key.crop.0 as f32 / dec.0 as f32,
+                            key.crop.1 as f32 / dec.1 as f32,
+                            key.crop.2 as f32 / dec.0 as f32,
+                            key.crop.3 as f32 / dec.1 as f32,
+                        ];
+                        v.clear_sharp(cx);
+                        v.sharp = Some(Sharp {
+                            path: key.path.clone(),
+                            frac,
+                            img: Arc::new(RenderImage::new(vec![image::Frame::new(buf)])),
+                            gpu_ms,
+                        });
+                    }
+                    Err(e) => {
+                        if timing() {
+                            eprintln!("timing sharp: 跳过（{e}）");
+                        }
+                        v.clear_sharp(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn notice_view(&self) -> Option<impl IntoElement> {
@@ -1056,11 +1236,13 @@ impl Viewer {
                     let scale = self.zoom.unwrap_or_else(|| self.fit_scale(*orig));
                     info.push(format!("{:.0}%", scale * 100.));
                 }
+                let sharp = self.sharp.as_ref().filter(|s| s.path == e.path).map(|s| s.gpu_ms);
                 info.push(fmt_bytes(e.size));
                 bar.child(button("back".into(), "‹ 网格", false).on_click(cx.listener(|v, _, _, cx| v.set_mode(Mode::Grid, cx))))
                     .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::text()).child(e.name.clone()))
                     .child(div().flex_1())
                     .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child(info.join("   ")))
+                    .when_some(sharp, |d, _| d.child(div().text_xs().text_color(theme::accent()).child("超分")))
             }
         }
     }
@@ -1257,6 +1439,15 @@ impl Viewer {
                             .h(b.size.height)
                             .opacity(enter_op),
                     )
+                    // MetalFX 超分过的可见区域，盖在原图上（位置按比例算，平移缩放时跟着走）
+                    .children(self.sharp.as_ref().filter(|s| s.path == e.path && grow >= 1.0 && t >= 1.0).map(|s| {
+                        img(s.img.clone())
+                            .absolute()
+                            .left(b.origin.x + b.size.width * s.frac[0])
+                            .top(b.origin.y + b.size.height * s.frac[1])
+                            .w(b.size.width * s.frac[2])
+                            .h(b.size.height * s.frac[3])
+                    }))
             }
             Some(Big::Failed(err)) => stage.child(center(format!("无法显示：{err}")).text_color(theme::bad())),
             _ => match self.thumb(&e.path) {
@@ -1304,6 +1495,7 @@ impl Render for Viewer {
         if self.show_info {
             self.request_info(cx);
         }
+        self.update_sharp(cx);
         let sf = window.scale_factor();
         if stage != self.stage || sf != self.scale_factor {
             self.stage = stage;
@@ -1383,7 +1575,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ToggleMute, _, cx| v.video.update(cx, |p, cx| p.toggle_mute(cx))))
             .on_action(cx.listener(|v, _: &SpeedUp, _, cx| v.video.update(cx, |p, cx| p.change_speed(1, cx))))
             .on_action(cx.listener(|v, _: &SpeedDown, _, cx| v.video.update(cx, |p, cx| p.change_speed(-1, cx))))
-            .on_action(cx.listener(|v, _: &ToggleSuperRes, _, cx| v.video.update(cx, |p, cx| p.toggle_superres(cx))))
+            .on_action(cx.listener(|v, _: &ToggleSuperRes, _, cx| v.toggle_superres(cx)))
             .on_action(cx.listener(|v, _: &Open, _, cx| v.prompt_open(cx)))
             .on_action(cx.listener(|v, _: &Trash, _, cx| v.trash_selected(cx)))
             .on_action(cx.listener(|v, _: &UndoTrash, _, cx| v.undo_trash(cx)))

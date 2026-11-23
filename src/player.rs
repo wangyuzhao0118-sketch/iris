@@ -736,9 +736,12 @@ impl VideoView {
         }
     }
 
-    /// S 键：开关 MetalFX 超分
-    pub fn toggle_superres(&mut self, cx: &mut Context<Self>) {
-        self.sr_on = !self.sr_on;
+    /// 开关 MetalFX 超分（S 键；开关状态由 Viewer 统一管理，图片和视频共用）
+    pub fn set_superres(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.sr_on = on;
+        if self.native.is_none() {
+            return;
+        }
         self.refresh_frame();
         let text = match (&self.sr, self.sr_on, self.sr_state) {
             (Some(Err(e)), _, _) => format!("超分不可用：{e}"),
@@ -915,7 +918,7 @@ impl Render for VideoView {
                                 (true, None, _) => "超分 开".to_string(),
                             })
                             .when(self.sr_state.is_some(), |d| d.text_color(theme::accent()))
-                            .on_click(cx.listener(|v, _, _, cx| v.toggle_superres(cx))),
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::viewer::ToggleSuperRes), cx)),
                         )
                         .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.change_speed(0, cx))))
                         .child(
