@@ -1,0 +1,179 @@
+//! Lumen：本地看图看片。
+//!
+//! 用法：`lumen [文件夹或文件]`
+//! 调试：`lumen --selftest-decode 路径…` 只解码并打印耗时，不打开窗口。
+mod imageio;
+mod library;
+mod theme;
+mod viewer;
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use gpui::{App, Application, Bounds, Focusable, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px, size};
+
+use viewer::*;
+
+actions!(lumen, [Quit]);
+
+fn selftest_decode(paths: &[String]) {
+    for p in paths {
+        let path = PathBuf::from(p);
+        let t = Instant::now();
+        let info = imageio::info(&path);
+        let t_info = t.elapsed();
+        let t = Instant::now();
+        let thumb = imageio::decode(&path, 384, false);
+        let t_thumb = t.elapsed();
+        let t = Instant::now();
+        let screen = imageio::decode(&path, 3840, true);
+        let t_screen = t.elapsed();
+        match (info, thumb, screen) {
+            (Ok(i), Ok(th), Ok(sc)) => println!(
+                "{p}\n  原图 {}×{} {} 帧（{t_info:.1?}）\n  缩略图 {}×{}（{t_thumb:.1?}）\n  屏幕尺寸 {}×{} {} 帧（{t_screen:.1?}）",
+                i.width,
+                i.height,
+                i.frames,
+                th.width(),
+                th.height(),
+                sc.width(),
+                sc.height(),
+                sc.frames.len()
+            ),
+            (a, b, c) => println!("{p}\n  失败：{:?} {:?} {:?}", a.err(), b.err().map(|_| ()), c.err().map(|_| ())),
+        }
+    }
+}
+
+fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
+    Some(match name {
+        "prev" => Box::new(Prev),
+        "next" => Box::new(Next),
+        "up" => Box::new(Up),
+        "down" => Box::new(Down),
+        "first" => Box::new(First),
+        "last" => Box::new(Last),
+        "enter" => Box::new(Enter),
+        "back" => Box::new(Back),
+        "zoom-in" => Box::new(ZoomIn),
+        "zoom-out" => Box::new(ZoomOut),
+        "zoom-fit" => Box::new(ZoomFit),
+        "zoom-actual" => Box::new(ZoomActual),
+        "sort-name" => Box::new(SortName),
+        "sort-modified" => Box::new(SortModified),
+        "sort-size" => Box::new(SortSize),
+        "wait" => return Some(Box::new(gpui::NoAction)),
+        _ => return None,
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--selftest-decode") {
+        return selftest_decode(&args[1..]);
+    }
+    let debug_actions = args.iter().position(|a| a == "--debug-actions").and_then(|i| args.get(i + 1)).cloned();
+    let open: Option<PathBuf> =
+        args.iter().enumerate().find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--debug-actions")).map(|(_, a)| PathBuf::from(a));
+
+    Application::new().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-o", Open, None),
+            KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+            KeyBinding::new("cmd-1", SortName, None),
+            KeyBinding::new("cmd-2", SortModified, None),
+            KeyBinding::new("cmd-3", SortSize, None),
+            // 网格
+            KeyBinding::new("left", Prev, Some("Grid")),
+            KeyBinding::new("right", Next, Some("Grid")),
+            KeyBinding::new("up", Up, Some("Grid")),
+            KeyBinding::new("down", Down, Some("Grid")),
+            KeyBinding::new("home", First, Some("Grid")),
+            KeyBinding::new("end", Last, Some("Grid")),
+            KeyBinding::new("enter", Enter, Some("Grid")),
+            KeyBinding::new("space", Enter, Some("Grid")),
+            KeyBinding::new("f", ToggleFullscreen, Some("Grid")),
+            // 单张
+            KeyBinding::new("left", Prev, Some("Single")),
+            KeyBinding::new("right", Next, Some("Single")),
+            KeyBinding::new("up", Prev, Some("Single")),
+            KeyBinding::new("down", Next, Some("Single")),
+            KeyBinding::new("space", Next, Some("Single")),
+            KeyBinding::new("shift-space", Prev, Some("Single")),
+            KeyBinding::new("home", First, Some("Single")),
+            KeyBinding::new("end", Last, Some("Single")),
+            KeyBinding::new("escape", Back, Some("Single")),
+            KeyBinding::new("enter", Back, Some("Single")),
+            KeyBinding::new("=", ZoomIn, Some("Single")),
+            KeyBinding::new("+", ZoomIn, Some("Single")),
+            KeyBinding::new("shift-=", ZoomIn, Some("Single")),
+            KeyBinding::new("-", ZoomOut, Some("Single")),
+            KeyBinding::new("0", ZoomFit, Some("Single")),
+            KeyBinding::new("1", ZoomActual, Some("Single")),
+            KeyBinding::new("f", ToggleFullscreen, Some("Single")),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![
+            Menu { name: "Lumen".into(), items: vec![MenuItem::action("退出 Lumen", Quit)] },
+            Menu { name: "文件".into(), items: vec![MenuItem::action("打开…", Open)] },
+            Menu {
+                name: "显示".into(),
+                items: vec![
+                    MenuItem::action("按名称排序", SortName),
+                    MenuItem::action("按修改时间排序", SortModified),
+                    MenuItem::action("按大小排序", SortSize),
+                    MenuItem::separator(),
+                    MenuItem::action("放大", ZoomIn),
+                    MenuItem::action("缩小", ZoomOut),
+                    MenuItem::action("适应窗口", ZoomFit),
+                    MenuItem::action("实际像素", ZoomActual),
+                    MenuItem::separator(),
+                    MenuItem::action("全屏", ToggleFullscreen),
+                ],
+            },
+        ]);
+        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Lumen".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.), px(13.))),
+                    }),
+                    window_min_size: Some(size(px(560.), px(400.))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let v = cx.new(|cx| {
+                        let mut v = Viewer::new(cx);
+                        if let Some(p) = &open {
+                            v.open_path(p, cx);
+                        }
+                        v
+                    });
+                    window.focus(&v.focus_handle(cx));
+                    v
+                },
+            )
+            .unwrap();
+        // 调试：--debug-actions next,enter,zoom-actual,… 每隔 0.8 秒执行一个动作，方便截图检查各个状态
+        if let Some(list) = debug_actions.clone() {
+            cx.spawn(async move |cx| {
+                for name in list.split(',') {
+                    cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+                    let Some(action) = debug_action(name.trim()) else {
+                        eprintln!("未知动作：{name}");
+                        continue;
+                    };
+                    let r = window.update(cx, |_, window, cx| window.dispatch_action(action, cx));
+                    eprintln!("debug-action {name}: {:?}", r.is_ok());
+                }
+            })
+            .detach();
+        }
+        cx.activate(true);
+    });
+}

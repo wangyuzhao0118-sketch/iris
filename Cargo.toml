@@ -1,0 +1,16 @@
+[package]
+name = "lumen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+# 和 gpui 用同一个版本，RenderImage 由 image::Frame 组成
+image = { version = "0.25", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.0"
+
+[profile.release]
+debug = false

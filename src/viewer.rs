@@ -1,0 +1,899 @@
+//! 主界面：缩略图网格 + 单张查看。
+//!
+//! - 网格用虚拟列表（每行一个列表项），只为看得见的格子生成缩略图；
+//!   缩略图在后台线程解码，同时最多 `THUMB_JOBS` 个，后请求的先做（正在看的那屏优先）。
+//! - 单张查看先按屏幕大小解码（快），放大到超过这个分辨率时再解码原图；
+//!   前后各 `PRELOAD` 张提前解码，切换时直接显示。
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{
+    App, ClickEvent, Context, CursorStyle, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    PathPromptOptions, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Size, Task,
+    UniformListScrollHandle, Window, WindowControlArea, actions, div, img, point, prelude::*, px, size, uniform_list,
+};
+
+use crate::imageio;
+use crate::library::{self, Entry, Kind, SortKey, fmt_bytes};
+use crate::theme;
+
+actions!(
+    lumen,
+    [Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName, SortModified, SortSize]
+);
+
+/// 顶栏高度
+pub const BAR_H: f32 = 40.;
+/// 网格：格子最小边长、间距、边距、文件名高度
+const MIN_CELL: f32 = 168.;
+const GAP: f32 = 10.;
+const PAD: f32 = 16.;
+const LABEL_H: f32 = 24.;
+/// 缩略图最长边（像素），够 2 倍屏上 180pt 的格子用
+const THUMB_PX: u32 = 384;
+/// 同时解码的缩略图数量
+const THUMB_JOBS: usize = 6;
+/// 内存里最多保留的缩略图（约 400 × 0.4MB）
+const THUMB_KEEP: usize = 400;
+/// 等待队列太长时丢掉最早的请求（多半已经滚出屏幕）
+const THUMB_QUEUE_MAX: usize = 300;
+/// 原图最多解码到的边长
+const FULL_CAP: u32 = 8192;
+/// 单张查看时前后各预加载几张
+const PRELOAD: usize = 2;
+/// 最大放大倍数（屏幕像素 / 原图像素）
+const MAX_SCALE: f32 = 32.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Grid,
+    Single,
+}
+
+enum Thumb {
+    Queued,
+    Loading,
+    Ready { img: Arc<RenderImage>, used: u64 },
+    Failed,
+}
+
+enum Big {
+    Loading,
+    Ready { img: Arc<RenderImage>, px: u32, orig: (u32, u32) },
+    Failed(String),
+}
+
+pub struct Viewer {
+    focus: FocusHandle,
+    dir: Option<PathBuf>,
+    entries: Vec<Entry>,
+    sort: SortKey,
+    error: Option<String>,
+    mode: Mode,
+    selected: usize,
+    /// 换文件夹时加一，丢弃过期的后台结果
+    generation: u64,
+    grid_scroll: UniformListScrollHandle,
+    cols: usize,
+    thumbs: HashMap<PathBuf, Thumb>,
+    thumb_queue: Vec<PathBuf>,
+    thumb_jobs: usize,
+    tick: u64,
+    big: HashMap<PathBuf, Big>,
+    /// 正在解码原图的文件
+    upgrading: HashSet<PathBuf>,
+    /// None 表示适应窗口；否则是「屏幕像素 / 原图像素」
+    zoom: Option<f32>,
+    /// 图片中心相对舞台中心的偏移
+    pan: Point<Pixels>,
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// 上一帧的舞台大小和缩放系数，缩放计算要用
+    stage: Size<Pixels>,
+    scale_factor: f32,
+    title: String,
+    _scan: Option<Task<()>>,
+}
+
+impl Focusable for Viewer {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Viewer {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Viewer {
+            focus: cx.focus_handle(),
+            dir: None,
+            entries: Vec::new(),
+            sort: SortKey::Name,
+            error: None,
+            mode: Mode::Grid,
+            selected: 0,
+            generation: 0,
+            grid_scroll: UniformListScrollHandle::new(),
+            cols: 1,
+            thumbs: HashMap::new(),
+            thumb_queue: Vec::new(),
+            thumb_jobs: 0,
+            tick: 0,
+            big: HashMap::new(),
+            upgrading: HashSet::new(),
+            zoom: None,
+            pan: Point::default(),
+            drag: None,
+            stage: size(px(1200.), px(800.)),
+            scale_factor: 2.0,
+            title: String::new(),
+            _scan: None,
+        }
+    }
+
+    // ------------------------------------------------------------------ 打开
+
+    /// 打开文件夹，或者打开一个文件（载入它所在的文件夹并直接查看它）
+    pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some((dir, file)) = library::resolve(path) else {
+            self.error = Some(format!("打不开：{}", path.display()));
+            cx.notify();
+            return;
+        };
+        self.clear_images(cx);
+        self.generation += 1;
+        let generation = self.generation;
+        self.dir = Some(dir.clone());
+        self.entries.clear();
+        self.error = None;
+        self.mode = Mode::Grid;
+        self.selected = 0;
+        let sort = self.sort;
+        cx.notify();
+        self._scan = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut e = library::scan(&dir)?;
+                    library::sort(&mut e, sort);
+                    Ok::<_, std::io::Error>(e)
+                })
+                .await;
+            this.update(cx, |v, cx| {
+                if v.generation != generation {
+                    return;
+                }
+                match res {
+                    Ok(entries) => {
+                        v.entries = entries;
+                        if let Some(f) = &file {
+                            if let Some(i) = v.entries.iter().position(|e| &e.path == f) {
+                                v.selected = i;
+                                v.set_mode(Mode::Single, cx);
+                            }
+                        }
+                        v.grid_scroll.scroll_to_item(v.selected / v.cols.max(1), ScrollStrategy::Top);
+                    }
+                    Err(e) => v.error = Some(format!("读取文件夹失败：{e}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn prompt_open(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: true, multiple: false, prompt: Some("打开".into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.first() {
+                    this.update(cx, |v, cx| v.open_path(p, cx)).ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 换文件夹时释放所有图片（包括 GPU 图集里的纹理）
+    fn clear_images(&mut self, cx: &mut Context<Self>) {
+        for (_, t) in self.thumbs.drain() {
+            if let Thumb::Ready { img, .. } = t {
+                cx.drop_image(img, None);
+            }
+        }
+        for (_, b) in self.big.drain() {
+            if let Big::Ready { img, .. } = b {
+                cx.drop_image(img, None);
+            }
+        }
+        self.thumb_queue.clear();
+        self.upgrading.clear();
+    }
+
+    fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        if self.sort == key {
+            return;
+        }
+        let current = self.entries.get(self.selected).map(|e| e.path.clone());
+        self.sort = key;
+        library::sort(&mut self.entries, key);
+        if let Some(p) = current {
+            self.selected = self.entries.iter().position(|e| e.path == p).unwrap_or(0);
+        }
+        self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ 选择和切换
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.reset_view();
+        match mode {
+            Mode::Single => self.ensure_big(cx),
+            Mode::Grid => self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top),
+        }
+        cx.notify();
+    }
+
+    fn select(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let i = i.min(self.entries.len() - 1);
+        if i == self.selected {
+            return;
+        }
+        self.selected = i;
+        match self.mode {
+            Mode::Grid => self.grid_scroll.scroll_to_item(i / self.cols.max(1), ScrollStrategy::Top),
+            Mode::Single => {
+                self.reset_view();
+                self.ensure_big(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n = self.entries.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let i = (self.selected as isize + delta).clamp(0, n - 1);
+        self.select(i as usize, cx);
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = None;
+        self.pan = Point::default();
+        self.drag = None;
+    }
+
+    // ------------------------------------------------------------------ 缩略图
+
+    fn request_thumb(&mut self, path: &Path) {
+        self.tick += 1;
+        match self.thumbs.get_mut(path) {
+            Some(Thumb::Ready { used, .. }) => *used = self.tick,
+            Some(Thumb::Queued) => {
+                // 重新看到了，挪到队尾（最先处理）
+                if let Some(i) = self.thumb_queue.iter().position(|p| p == path) {
+                    let p = self.thumb_queue.remove(i);
+                    self.thumb_queue.push(p);
+                }
+            }
+            Some(_) => {}
+            None => {
+                self.thumbs.insert(path.to_path_buf(), Thumb::Queued);
+                self.thumb_queue.push(path.to_path_buf());
+                if self.thumb_queue.len() > THUMB_QUEUE_MAX {
+                    let stale: Vec<_> = self.thumb_queue.drain(..self.thumb_queue.len() - THUMB_QUEUE_MAX).collect();
+                    for p in stale {
+                        self.thumbs.remove(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
+        while self.thumb_jobs < THUMB_JOBS {
+            let Some(path) = self.thumb_queue.pop() else { break };
+            self.thumbs.insert(path.clone(), Thumb::Loading);
+            self.thumb_jobs += 1;
+            let generation = self.generation;
+            cx.spawn(async move |this, cx| {
+                let p = path.clone();
+                let res = cx.background_executor().spawn(async move { imageio::decode(&p, THUMB_PX, false) }).await;
+                this.update(cx, |v, cx| {
+                    if v.generation != generation {
+                        return;
+                    }
+                    v.thumb_jobs -= 1;
+                    v.tick += 1;
+                    let t = match res {
+                        Ok(d) => Thumb::Ready { img: Arc::new(RenderImage::new(d.frames)), used: v.tick },
+                        Err(_) => Thumb::Failed,
+                    };
+                    v.thumbs.insert(path, t);
+                    v.evict_thumbs(cx);
+                    v.pump_thumbs(cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn evict_thumbs(&mut self, cx: &mut Context<Self>) {
+        let mut ready: Vec<(u64, PathBuf)> =
+            self.thumbs.iter().filter_map(|(p, t)| if let Thumb::Ready { used, .. } = t { Some((*used, p.clone())) } else { None }).collect();
+        if ready.len() <= THUMB_KEEP {
+            return;
+        }
+        ready.sort();
+        for (_, p) in ready.into_iter().take(self.thumbs.len().saturating_sub(THUMB_KEEP)) {
+            if let Some(Thumb::Ready { img, .. }) = self.thumbs.remove(&p) {
+                cx.drop_image(img, None);
+            }
+        }
+    }
+
+    fn thumb(&self, path: &Path) -> Option<Arc<RenderImage>> {
+        match self.thumbs.get(path) {
+            Some(Thumb::Ready { img, .. }) => Some(img.clone()),
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------------ 单张大图
+
+    /// 屏幕大小对应的解码尺寸（像素）
+    fn screen_px(&self) -> u32 {
+        let s = self.stage.width.max(self.stage.height);
+        ((f32::from(s) * self.scale_factor).ceil() as u32).max(1024)
+    }
+
+    /// 当前这张和前后几张：没解码的开始解码，太远的释放
+    fn ensure_big(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Single || self.entries.is_empty() {
+            return;
+        }
+        let lo = self.selected.saturating_sub(PRELOAD);
+        let hi = (self.selected + PRELOAD).min(self.entries.len() - 1);
+        // 先当前，再后一张、前一张……
+        let mut order = vec![self.selected];
+        for d in 1..=PRELOAD {
+            if self.selected + d <= hi {
+                order.push(self.selected + d);
+            }
+            if self.selected >= lo + d {
+                order.push(self.selected - d);
+            }
+        }
+        let keep: HashSet<PathBuf> = (lo..=hi).map(|i| self.entries[i].path.clone()).collect();
+        let far: Vec<PathBuf> = self.big.keys().filter(|p| !keep.contains(*p)).cloned().collect();
+        for p in far {
+            if let Some(Big::Ready { img, .. }) = self.big.remove(&p) {
+                cx.drop_image(img, None);
+            }
+        }
+        let px = self.screen_px();
+        for i in order {
+            let e = &self.entries[i];
+            if e.kind == Kind::Image && !self.big.contains_key(&e.path) {
+                let path = e.path.clone();
+                self.big.insert(path.clone(), Big::Loading);
+                self.decode_big(path, px, cx);
+            }
+        }
+    }
+
+    fn decode_big(&mut self, path: PathBuf, max_px: u32, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let res = cx.background_executor().spawn(async move { imageio::decode(&p, max_px, true) }).await;
+            this.update(cx, |v, cx| {
+                if v.generation != generation {
+                    return;
+                }
+                v.upgrading.remove(&path);
+                // 已经滑远、被释放了就不要了
+                if !v.big.contains_key(&path) {
+                    return;
+                }
+                let new = match res {
+                    Ok(d) => {
+                        let px = d.width().max(d.height());
+                        Big::Ready { orig: (d.orig_w, d.orig_h), px, img: Arc::new(RenderImage::new(d.frames)) }
+                    }
+                    Err(e) => Big::Failed(e),
+                };
+                // 升级失败时保留原来的屏幕尺寸版本
+                if matches!(new, Big::Failed(_)) && matches!(v.big.get(&path), Some(Big::Ready { .. })) {
+                    return;
+                }
+                if let Some(Big::Ready { img, .. }) = v.big.insert(path, new) {
+                    cx.drop_image(img, None);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 放大到超过已解码的分辨率时，解码更清晰的版本
+    fn maybe_upgrade(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = self.entries.get(self.selected) else { return };
+        let Some(Big::Ready { px, orig, .. }) = self.big.get(&e.path) else { return };
+        let long = orig.0.max(orig.1);
+        let scale = self.zoom.unwrap_or_else(|| self.fit_scale(*orig));
+        let need = ((long as f32 * scale).ceil() as u32).min(long).min(FULL_CAP);
+        if need as f32 > *px as f32 * 1.05 && !self.upgrading.contains(&e.path) {
+            let path = e.path.clone();
+            self.upgrading.insert(path.clone());
+            // 一步到位解码到上限，继续放大时不用再解码
+            self.decode_big(path, long.min(FULL_CAP), cx);
+        }
+    }
+
+    fn current_orig(&self) -> Option<(u32, u32)> {
+        let e = self.entries.get(self.selected)?;
+        match self.big.get(&e.path) {
+            Some(Big::Ready { orig, .. }) => Some(*orig),
+            _ => None,
+        }
+    }
+
+    /// 适应窗口时的缩放（屏幕像素 / 原图像素）；小图不放大
+    fn fit_scale(&self, orig: (u32, u32)) -> f32 {
+        let sw = f32::from(self.stage.width) * self.scale_factor;
+        let sh = f32::from(self.stage.height) * self.scale_factor;
+        (sw / orig.0.max(1) as f32).min(sh / orig.1.max(1) as f32).min(1.0)
+    }
+
+    /// 以舞台上的某一点（相对舞台中心）为中心缩放
+    fn zoom_to(&mut self, new_scale: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(orig) = self.current_orig() else { return };
+        let fit = self.fit_scale(orig);
+        let old = self.zoom.unwrap_or(fit);
+        let min = (fit * 0.5).min(1.0);
+        let new = new_scale.clamp(min, MAX_SCALE);
+        if (new / fit - 1.0).abs() < 0.02 {
+            self.zoom = None;
+            self.pan = Point::default();
+        } else {
+            let k = new / old;
+            self.pan = point(anchor.x - (anchor.x - self.pan.x) * k, anchor.y - (anchor.y - self.pan.y) * k);
+            self.zoom = Some(new);
+        }
+        self.clamp_pan();
+        self.maybe_upgrade(cx);
+        cx.notify();
+    }
+
+    fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(orig) = self.current_orig() else { return };
+        let cur = self.zoom.unwrap_or_else(|| self.fit_scale(orig));
+        self.zoom_to(cur * factor, anchor, cx);
+    }
+
+    /// 图片在舞台上显示的大小（逻辑像素）
+    fn display_size(&self, orig: (u32, u32)) -> Size<Pixels> {
+        let s = self.zoom.unwrap_or_else(|| self.fit_scale(orig)) / self.scale_factor;
+        size(px(orig.0 as f32 * s), px(orig.1 as f32 * s))
+    }
+
+    /// 比舞台小的方向居中；比舞台大的方向不能拖出空白
+    fn clamp_pan(&mut self) {
+        let Some(orig) = self.current_orig() else { return };
+        let d = self.display_size(orig);
+        let lim = |disp: Pixels, stage: Pixels| if disp <= stage { px(0.) } else { (disp - stage) / 2. };
+        let (lx, ly) = (lim(d.width, self.stage.width), lim(d.height, self.stage.height));
+        self.pan = point(self.pan.x.clamp(-lx, lx), self.pan.y.clamp(-ly, ly));
+    }
+
+    /// 窗口坐标 → 相对舞台中心
+    fn stage_point(&self, p: Point<Pixels>) -> Point<Pixels> {
+        point(p.x - self.stage.width / 2., p.y - px(BAR_H) - self.stage.height / 2.)
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let anchor = self.stage_point(ev.position);
+        match ev.delta {
+            ScrollDelta::Lines(l) => self.zoom_by(1.2f32.powf(l.y), anchor, cx),
+            ScrollDelta::Pixels(p) if ev.modifiers.platform || ev.modifiers.control => {
+                self.zoom_by((f32::from(p.y) * 0.006).exp(), anchor, cx)
+            }
+            ScrollDelta::Pixels(p) => {
+                if self.zoom.is_some() {
+                    self.pan = self.pan + p;
+                    self.clamp_pan();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn on_stage_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        if ev.click_count >= 2 {
+            // 双击：适应窗口 ↔ 实际像素
+            let anchor = self.stage_point(ev.position);
+            if self.zoom.is_some() {
+                self.reset_view();
+                cx.notify();
+            } else {
+                self.zoom_to(1.0, anchor, cx);
+            }
+            return;
+        }
+        if self.zoom.is_some() {
+            self.drag = Some((ev.position, self.pan));
+        }
+    }
+
+    fn on_stage_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((start, pan0)) = self.drag else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        self.pan = pan0 + (ev.position - start);
+        self.clamp_pan();
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ 动作
+
+    fn on_prev(&mut self, _: &Prev, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(-1, cx);
+    }
+    fn on_next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(1, cx);
+    }
+    fn on_up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(-(self.cols as isize), cx);
+    }
+    fn on_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        self.step(self.cols as isize, cx);
+    }
+    fn on_first(&mut self, _: &First, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(0, cx);
+    }
+    fn on_last(&mut self, _: &Last, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(self.entries.len().saturating_sub(1), cx);
+    }
+    fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.entries.is_empty() {
+            self.set_mode(Mode::Single, cx);
+        }
+    }
+    fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        // 全屏时 Esc 先退出全屏
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+            return;
+        }
+        self.set_mode(Mode::Grid, cx);
+    }
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(1.25, Point::default(), cx);
+    }
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(0.8, Point::default(), cx);
+    }
+    fn on_zoom_fit(&mut self, _: &ZoomFit, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_view();
+        cx.notify();
+    }
+    fn on_zoom_actual(&mut self, _: &ZoomActual, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_to(1.0, Point::default(), cx);
+    }
+
+    // ------------------------------------------------------------------ 渲染
+
+    fn bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut bar = div()
+            .h(px(BAR_H))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            // 左边留给红绿灯
+            .pl(px(84.))
+            .pr_3()
+            .bg(theme::bar())
+            .border_b_1()
+            .border_color(theme::border())
+            .window_control_area(WindowControlArea::Drag)
+            .text_sm();
+        let Some(dir) = &self.dir else {
+            return bar.child(div().text_color(theme::muted()).child("Lumen"));
+        };
+        match self.mode {
+            Mode::Grid => {
+                let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
+                let images = self.entries.iter().filter(|e| e.kind == Kind::Image).count();
+                let videos = self.entries.len() - images;
+                let mut count = format!("{images} 张图片");
+                if videos > 0 {
+                    count.push_str(&format!(" · {videos} 个视频"));
+                }
+                bar = bar
+                    .child(div().text_color(theme::text()).whitespace_nowrap().child(name))
+                    .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child(count))
+                    .child(div().flex_1());
+                for key in SortKey::ALL {
+                    let active = self.sort == key;
+                    bar = bar.child(
+                        button(SharedString::from(format!("sort-{}", key.label())), key.label(), active)
+                            .on_click(cx.listener(move |v, _, _, cx| v.set_sort(key, cx))),
+                    );
+                }
+                bar.child(div().w(px(6.))).child(button("open".into(), "打开…", false).on_click(cx.listener(|v, _, _, cx| v.prompt_open(cx))))
+            }
+            Mode::Single => {
+                let Some(e) = self.entries.get(self.selected) else { return bar };
+                let mut info = vec![format!("{} / {}", self.selected + 1, self.entries.len())];
+                if let Some(Big::Ready { orig, .. }) = self.big.get(&e.path) {
+                    info.push(format!("{} × {}", orig.0, orig.1));
+                    let scale = self.zoom.unwrap_or_else(|| self.fit_scale(*orig));
+                    info.push(format!("{:.0}%", scale * 100.));
+                }
+                info.push(fmt_bytes(e.size));
+                bar.child(button("back".into(), "‹ 网格", false).on_click(cx.listener(|v, _, _, cx| v.set_mode(Mode::Grid, cx))))
+                    .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(theme::text()).child(e.name.clone()))
+                    .child(div().flex_1())
+                    .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child(info.join("   ")))
+            }
+        }
+    }
+
+    fn grid(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(self.stage.width);
+        let cols = (((width - 2. * PAD + GAP) / (MIN_CELL + GAP)).floor() as usize).max(1);
+        if cols != self.cols {
+            self.cols = cols;
+        }
+        let cell = (width - 2. * PAD - GAP * (cols - 1) as f32) / cols as f32;
+        let rows = self.entries.len().div_ceil(cols);
+        uniform_list(
+            "grid",
+            rows,
+            cx.processor(move |v, range: Range<usize>, _window, cx| {
+                let mut out = Vec::with_capacity(range.len());
+                for row in range {
+                    let start = row * cols;
+                    let end = (start + cols).min(v.entries.len());
+                    let mut r = div().flex().gap(px(GAP)).px(px(PAD)).pt(px(if row == 0 { PAD } else { 0. })).pb(px(GAP));
+                    for i in start..end {
+                        if v.entries[i].kind == Kind::Image {
+                            let p = v.entries[i].path.clone();
+                            v.request_thumb(&p);
+                        }
+                        r = r.child(v.tile(i, cell, cx));
+                    }
+                    out.push(r);
+                }
+                v.pump_thumbs(cx);
+                out
+            }),
+        )
+        .track_scroll(self.grid_scroll.clone())
+        .flex_1()
+    }
+
+    fn tile(&self, i: usize, cell: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let e = &self.entries[i];
+        let selected = i == self.selected;
+        let pic = match (e.kind, self.thumb(&e.path)) {
+            (Kind::Image, Some(t)) => {
+                // 比格子还小的图按原大小显示，不放大
+                let s = t.size(0);
+                let (w, h) = (s.width.0 as f32 / self.scale_factor, s.height.0 as f32 / self.scale_factor);
+                if w.max(h) < cell - 8. {
+                    img(t).w(px(w)).h(px(h)).into_any_element()
+                } else {
+                    img(t).size_full().object_fit(ObjectFit::Contain).into_any_element()
+                }
+            }
+            (Kind::Image, None) => {
+                let failed = matches!(self.thumbs.get(&e.path), Some(Thumb::Failed));
+                div().text_xs().text_color(theme::faint()).child(if failed { "无法解码" } else { "" }).into_any_element()
+            }
+            (Kind::Video, _) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .text_color(theme::muted())
+                .child(div().text_2xl().child("▶"))
+                .child(div().text_xs().text_color(theme::faint()).child("视频"))
+                .into_any_element(),
+        };
+        div()
+            .id(("tile", i))
+            .w(px(cell))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(cell))
+                    .h(px(cell))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .bg(theme::card())
+                    .border_2()
+                    .border_color(if selected { theme::accent() } else { gpui::transparent_black() })
+                    .p(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(pic),
+            )
+            .child(
+                div()
+                    .h(px(LABEL_H - 4.))
+                    .px_1()
+                    .text_xs()
+                    .text_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if selected { theme::text() } else { theme::muted() })
+                    .child(e.name.clone()),
+            )
+            .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                v.select(i, cx);
+                if ev.click_count() >= 2 {
+                    v.set_mode(Mode::Single, cx);
+                }
+                cx.notify();
+            }))
+    }
+
+    fn single(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let stage = div()
+            .id("stage")
+            .flex_1()
+            .relative()
+            .overflow_hidden()
+            .bg(theme::stage())
+            .on_scroll_wheel(cx.listener(|v, ev: &ScrollWheelEvent, _, cx| v.on_scroll(ev, cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| v.on_stage_down(ev, cx)))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.on_stage_move(ev, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.drag = None));
+        let center = |s: String| div().size_full().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child(s);
+        let Some(e) = self.entries.get(self.selected) else { return stage };
+        if e.kind == Kind::Video {
+            return stage.child(center("视频播放会在 M2 接入".into()));
+        }
+        let (sw, sh) = (self.stage.width, self.stage.height);
+        match self.big.get(&e.path) {
+            Some(Big::Ready { img: image, orig, .. }) => {
+                let d = self.display_size(*orig);
+                let left = (sw - d.width) / 2. + self.pan.x;
+                let top = (sh - d.height) / 2. + self.pan.y;
+                let zoomed = self.zoom.is_some();
+                stage
+                    .when(zoomed, |s| s.cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
+                    // 带 id 才会播放动图（gpui 按 id 记住当前帧）
+                    .child(img(image.clone()).id(("big", self.selected)).absolute().left(left).top(top).w(d.width).h(d.height))
+            }
+            Some(Big::Failed(err)) => stage.child(center(format!("无法显示：{err}")).text_color(theme::bad())),
+            _ => match self.thumb(&e.path) {
+                // 大图还没解出来：先把缩略图放大顶上
+                Some(t) => stage.child(div().size_full().p_4().child(img(t).size_full().object_fit(ObjectFit::Contain).opacity(0.6))),
+                None => stage.child(center("正在解码…".into())),
+            },
+        }
+    }
+
+    fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(div().text_xl().text_color(theme::text()).child(self.error.clone().unwrap_or_else(|| "把文件夹或图片拖到这里".into())))
+            .child(div().text_sm().text_color(theme::faint()).child("也可以按 ⌘O 选择"))
+            .child(button("open-empty".into(), "打开…", true).on_click(cx.listener(|v, _, _, cx| v.prompt_open(cx))))
+    }
+}
+
+fn button(id: SharedString, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(3.))
+        .rounded_md()
+        .text_xs()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .when(active, |d| d.bg(theme::selected()).text_color(theme::text()))
+        .when(!active, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::hover()).text_color(theme::text())))
+        .child(label)
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        let stage = size(vp.width, (vp.height - px(BAR_H)).max(px(1.)));
+        let sf = window.scale_factor();
+        if stage != self.stage || sf != self.scale_factor {
+            self.stage = stage;
+            self.scale_factor = sf;
+            self.clamp_pan();
+            // 窗口变大后屏幕尺寸的解码可能不够清楚了
+            self.maybe_upgrade(cx);
+        }
+        let title = match (&self.dir, self.mode) {
+            (None, _) => "Lumen".to_string(),
+            (Some(_), Mode::Single) => self.entries.get(self.selected).map(|e| e.name.clone()).unwrap_or_default(),
+            (Some(d), Mode::Grid) => d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        };
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+        let body = if self.dir.is_none() || (self.entries.is_empty() && self.error.is_some()) {
+            self.empty(cx).into_any_element()
+        } else if self.entries.is_empty() {
+            div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child("这个文件夹里没有图片或视频").into_any_element()
+        } else {
+            match self.mode {
+                Mode::Grid => self.grid(cx).into_any_element(),
+                Mode::Single => self.single(cx).into_any_element(),
+            }
+        };
+        div()
+            .id("root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .font_family(".SystemUIFont")
+            .track_focus(&self.focus)
+            .key_context(match self.mode {
+                Mode::Grid => "Grid",
+                Mode::Single => "Single",
+            })
+            .on_action(cx.listener(|v, _: &Open, _, cx| v.prompt_open(cx)))
+            .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
+            .on_action(cx.listener(|v, _: &SortName, _, cx| v.set_sort(SortKey::Name, cx)))
+            .on_action(cx.listener(|v, _: &SortModified, _, cx| v.set_sort(SortKey::Modified, cx)))
+            .on_action(cx.listener(|v, _: &SortSize, _, cx| v.set_sort(SortKey::Size, cx)))
+            .on_action(cx.listener(Self::on_prev))
+            .on_action(cx.listener(Self::on_next))
+            .on_action(cx.listener(Self::on_up))
+            .on_action(cx.listener(Self::on_down))
+            .on_action(cx.listener(Self::on_first))
+            .on_action(cx.listener(Self::on_last))
+            .on_action(cx.listener(Self::on_enter))
+            .on_action(cx.listener(Self::on_back))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_fit))
+            .on_action(cx.listener(Self::on_zoom_actual))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::hover()))
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, window, cx| {
+                if let Some(p) = paths.paths().first() {
+                    v.open_path(p, cx);
+                    window.focus(&v.focus);
+                }
+            }))
+            .child(self.bar(cx))
+            .child(body)
+    }
+}
