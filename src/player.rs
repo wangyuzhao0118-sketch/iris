@@ -1103,7 +1103,7 @@ pub fn selftest_superres(path: &Path, out: (u32, u32), dir: &Path) {
     save("metalfx.png", w, h, px);
 }
 
-/// `lumen --selftest-video 路径`：不开窗口，播放几秒并打印解码结果，再取缩略图
+/// `iris --selftest-video 路径`：不开窗口，播放几秒并打印解码结果，再取缩略图
 pub fn selftest(path: &Path) {
     use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
     let t = Instant::now();

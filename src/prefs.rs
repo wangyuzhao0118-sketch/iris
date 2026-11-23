@@ -1,6 +1,6 @@
 //! 记住排序方式、显示的类型和两个侧栏的开关，下次打开还是一样。
 //!
-//! 存在 `~/Library/Application Support/Lumen/prefs.txt`，每行 `名字=值`。
+//! 存在 `~/Library/Application Support/Iris/prefs.txt`，每行 `名字=值`。
 use std::path::PathBuf;
 
 use crate::library::{Show, SortKey};
@@ -24,7 +24,7 @@ impl Default for Prefs {
 
 fn file() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Application Support/Lumen/prefs.txt")
+    home.join("Library/Application Support/Iris/prefs.txt")
 }
 
 fn parse(text: &str) -> Prefs {
@@ -48,6 +48,25 @@ fn render(p: &Prefs) -> String {
     format!("sort={}\nreverse={}\nshow={}\nsidebar={}\ntree={}\n", p.sort.id(), p.reverse as u8, p.show.id(), p.sidebar as u8, p.tree as u8)
 }
 
+/// 改名前叫 Lumen：把旧目录（缩略图缓存、播放位置、设置）搬到 Iris 下；新目录已经有了就不动
+pub fn migrate_from_lumen() {
+    if let Some(home) = std::env::var_os("HOME") {
+        migrate_in(std::path::Path::new(&home));
+    }
+}
+
+fn migrate_in(home: &std::path::Path) {
+    for base in ["Library/Caches", "Library/Application Support"] {
+        let (old, new) = (home.join(base).join("Lumen"), home.join(base).join("Iris"));
+        if old.is_dir() && !new.exists() {
+            match std::fs::rename(&old, &new) {
+                Ok(()) => eprintln!("已把 {} 搬到 {}", old.display(), new.display()),
+                Err(e) => eprintln!("搬 {} 失败：{e}", old.display()),
+            }
+        }
+    }
+}
+
 pub fn load() -> Prefs {
     std::fs::read_to_string(file()).map(|t| parse(&t)).unwrap_or_default()
 }
@@ -66,6 +85,27 @@ pub fn save(p: &Prefs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate() {
+        let home = std::env::temp_dir().join(format!("iris-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let old = home.join("Library/Caches/Lumen/thumbs");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("a"), b"1").unwrap();
+        // 新目录已经有了：不覆盖
+        std::fs::create_dir_all(home.join("Library/Application Support/Lumen")).unwrap();
+        std::fs::create_dir_all(home.join("Library/Application Support/Iris")).unwrap();
+        std::fs::write(home.join("Library/Application Support/Iris/prefs.txt"), b"new").unwrap();
+        migrate_in(&home);
+        assert_eq!(std::fs::read(home.join("Library/Caches/Iris/thumbs/a")).unwrap(), b"1");
+        assert!(!home.join("Library/Caches/Lumen").exists());
+        assert!(home.join("Library/Application Support/Lumen").exists());
+        assert_eq!(std::fs::read(home.join("Library/Application Support/Iris/prefs.txt")).unwrap(), b"new");
+        // 再跑一次什么也不做
+        migrate_in(&home);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn round_trip() {

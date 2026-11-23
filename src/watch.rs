@@ -114,7 +114,7 @@ impl Watcher {
                 drop(Box::from_raw(shared));
                 return None;
             }
-            let queue = dispatch_queue_create(c"lumen.watch".as_ptr(), std::ptr::null());
+            let queue = dispatch_queue_create(c"iris.watch".as_ptr(), std::ptr::null());
             FSEventStreamSetDispatchQueue(stream, queue);
             if !FSEventStreamStart(stream) {
                 FSEventStreamInvalidate(stream);
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn sees_changes() {
-        let dir = std::env::temp_dir().join(format!("lumen-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iris-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let (w, mut rx) = Watcher::new(&dir).unwrap();

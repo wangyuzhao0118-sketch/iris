@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn trash_and_put_back() {
-        let dir = std::env::temp_dir().join(format!("lumen-trash-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iris-trash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("测试 文件.txt");
         std::fs::write(&f, b"hello").unwrap();
@@ -139,7 +139,7 @@ mod tests {
     /// 用一个临时的剪贴板测试，不动系统剪贴板
     #[test]
     fn clipboard() {
-        let a = std::env::temp_dir().join("lumen 剪贴板 a.txt");
+        let a = std::env::temp_dir().join("iris 剪贴板 a.txt");
         std::fs::write(&a, b"a").unwrap();
         let a = std::fs::canonicalize(&a).unwrap();
         unsafe {

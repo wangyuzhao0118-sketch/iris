@@ -1,6 +1,6 @@
 //! 记住每个视频播放到哪里，下次打开从那里继续。
 //!
-//! 存在 `~/Library/Application Support/Lumen/positions.txt`，每行 `秒数<TAB>路径`，
+//! 存在 `~/Library/Application Support/Iris/positions.txt`，每行 `秒数<TAB>路径`，
 //! 最近写入的在最后；超过上限时丢掉最早的。
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ pub const END_MARGIN: f64 = 8.0;
 
 fn file() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Application Support/Lumen/positions.txt")
+    home.join("Library/Application Support/Iris/positions.txt")
 }
 
 fn parse(text: &str) -> Vec<(f64, String)> {
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let dir = std::env::temp_dir().join(format!("lumen-resume-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iris-resume-{}", std::process::id()));
         let store = dir.join("positions.txt");
         let a = Path::new("/videos/a b.mp4");
         let b = Path::new("/videos/b.mov");

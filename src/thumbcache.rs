@@ -1,4 +1,4 @@
-//! 磁盘缩略图缓存：`~/Library/Caches/Lumen/thumbs`。
+//! 磁盘缩略图缓存：`~/Library/Caches/Iris/thumbs`。
 //!
 //! - 键由「路径 + 文件大小 + 修改时间 + 缩略图尺寸」算出，文件一改就自动失效。
 //! - 每个文件：`LTH1` + 时长（f64，小端，NaN 表示没有）+ JPEG/PNG 数据。
@@ -20,11 +20,11 @@ const TRIM_TO: u64 = 400 * 1024 * 1024;
 const TOUCH_AFTER: Duration = Duration::from_secs(24 * 3600);
 
 pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("LUMEN_CACHE_DIR") {
+    if let Some(d) = std::env::var_os("IRIS_CACHE_DIR") {
         return PathBuf::from(d);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Caches/Lumen/thumbs")
+    home.join("Library/Caches/Iris/thumbs")
 }
 
 /// FNV-1a：结果固定，不随 Rust 版本变化
@@ -141,7 +141,7 @@ mod tests {
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lumen-cache-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("iris-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

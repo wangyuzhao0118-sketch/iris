@@ -1,8 +1,8 @@
-//! Lumen：本地看图看片。
+//! Iris：本地看图看片。
 //!
-//! 用法：`lumen [文件夹或文件]`
-//! 调试：`lumen --selftest-decode 路径…` 只解码并打印耗时，不打开窗口；
-//! `lumen --selftest-video 路径` 取缩略图并播放 3 秒。
+//! 用法：`iris [文件夹或文件]`
+//! 调试：`iris --selftest-decode 路径…` 只解码并打印耗时，不打开窗口；
+//! `iris --selftest-video 路径` 取缩略图并播放 3 秒。
 mod anim;
 mod imageio;
 mod library;
@@ -25,7 +25,7 @@ use gpui::{App, Application, Bounds, Focusable, KeyBinding, Menu, MenuItem, Titl
 
 use viewer::*;
 
-actions!(lumen, [Quit]);
+actions!(iris, [Quit]);
 
 fn selftest_decode(paths: &[String]) {
     for p in paths {
@@ -153,6 +153,7 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
 
 fn main() {
     viewer::START.get_or_init(Instant::now);
+    prefs::migrate_from_lumen();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest-decode") {
         return selftest_decode(&args[1..]);
@@ -271,7 +272,7 @@ fn main() {
         // 只有一个窗口，关掉就退出（退出时播放器会记下播放位置）
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.set_menus(vec![
-            Menu { name: "Lumen".into(), items: vec![MenuItem::action("退出 Lumen", Quit)] },
+            Menu { name: "Iris".into(), items: vec![MenuItem::action("退出 Iris", Quit)] },
             Menu {
                 name: "文件".into(),
                 items: vec![
@@ -324,7 +325,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Lumen".into()),
+                        title: Some("Iris".into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.), px(13.))),
                     }),

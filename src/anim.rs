@@ -4,10 +4,10 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// 调试用：环境变量 `LUMEN_SLOW_ANIM=10` 让所有动画慢 10 倍，方便截图检查中间帧
+/// 调试用：环境变量 `IRIS_SLOW_ANIM=10` 让所有动画慢 10 倍，方便截图检查中间帧
 fn ms(n: u64) -> Duration {
     static SLOW: OnceLock<u64> = OnceLock::new();
-    let k = *SLOW.get_or_init(|| std::env::var("LUMEN_SLOW_ANIM").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
+    let k = *SLOW.get_or_init(|| std::env::var("IRIS_SLOW_ANIM").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
     Duration::from_millis(n * k)
 }
 

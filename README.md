@@ -1,8 +1,12 @@
-# Lumen：本地看图看片
+# Iris：本地看图看片
 
 一个专注于浏览本地图片和视频的 macOS 小软件。打开文件夹后先看缩略图网格，回车进入单张查看，方向键切换，Esc 返回网格。基于 Rust + GPUI，图片用系统自带的 ImageIO 解码，视频用 AVPlayer 硬件解码、Metal 直接绘制。
 
-视频会记住播放位置（存在 `~/Library/Application Support/Lumen/positions.txt`），下次打开从那里继续。暂不支持 mkv / webm / avi 等 macOS 自带解码器不认的格式。
+名字取自 iris：既是虹膜，也是相机的光圈；缩写 Ir 是铱，这个元素本身就因彩虹女神 Iris 得名（它的盐类颜色丰富）。图标和 prj22 的 Lithium 同一套样式：黑色圆角方块，白色粗体的元素符号。原来的照片样式图标留在 `assets/icon-options/lumen-photo.svg`。
+
+以前叫 Lumen。第一次启动 Iris 时，会把 `~/Library/Caches/Lumen` 和 `~/Library/Application Support/Lumen` 自动搬到同位置的 `Iris` 目录，播放位置、设置和缩略图缓存都还在；`./bundle.sh` 也会顺手删掉旧的 `target/Lumen.app` 并从「打开方式」里注销。
+
+视频会记住播放位置（存在 `~/Library/Application Support/Iris/positions.txt`），下次打开从那里继续。暂不支持 mkv / webm / avi 等 macOS 自带解码器不认的格式。
 
 ## 文件夹树
 
@@ -10,11 +14,11 @@
 
 ## 排序、筛选和多选
 
-网格顶栏可以按名称、拍摄时间、修改时间、大小排序，再点一次当前的方式就反过来（箭头 ↑ 表示从小到大 / 从旧到新，↓ 相反）。拍摄时间读图片的 EXIF（只读文件头，几千张也就一两秒，在后台读完再重新排）；没有 EXIF 的图片和视频用文件的创建时间和修改时间里早的那个。旁边的「全部 / 图片 / 视频」只看某一类，右边的搜索框按文件名筛选（不分大小写，空格隔开的几个词都要包含），支持中文输入法。排序方式和类型筛选会记在 `~/Library/Application Support/Lumen/prefs.txt`，下次打开还是一样；搜索词换文件夹时清空。
+网格顶栏可以按名称、拍摄时间、修改时间、大小排序，再点一次当前的方式就反过来（箭头 ↑ 表示从小到大 / 从旧到新，↓ 相反）。拍摄时间读图片的 EXIF（只读文件头，几千张也就一两秒，在后台读完再重新排）；没有 EXIF 的图片和视频用文件的创建时间和修改时间里早的那个。旁边的「全部 / 图片 / 视频」只看某一类，右边的搜索框按文件名筛选（不分大小写，空格隔开的几个词都要包含），支持中文输入法。排序方式和类型筛选会记在 `~/Library/Application Support/Iris/prefs.txt`，下次打开还是一样；搜索词换文件夹时清空。
 
 网格里 ⌘ + 点击加选或取消，⇧ + 点击或 ⇧ + 方向键选一段，⌘A 全选，Esc 取消。选了多个之后，⌘⌫ 一起移到废纸篓（⌘Z 一起放回）、⌘R 在 Finder 里一起选中、⌘C 把文件放到剪贴板，可以直接粘贴到 Finder 或聊天窗口。
 
-缩略图缓存在 `~/Library/Caches/Lumen/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
+缩略图缓存在 `~/Library/Caches/Iris/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
 
 ## 看视频：列表和全屏
 
@@ -60,7 +64,7 @@ cargo run --release -- ~/Pictures
 ./bundle.sh
 ```
 
-生成 `target/Lumen.app`，可以拖进「应用程序」。装好后在 Finder 里对图片、视频或文件夹点右键 →「打开方式」就能看到 Lumen，也可以直接拖到 Dock 图标上打开。图标源文件是 `assets/AppIcon.svg`，改完运行 `tools/make-icon.sh assets/AppIcon.svg` 重新生成 `AppIcon.icns`。
+生成 `target/Iris.app`，可以拖进「应用程序」。装好后在 Finder 里对图片、视频或文件夹点右键 →「打开方式」就能看到 Iris，也可以直接拖到 Dock 图标上打开。图标源文件是 `assets/AppIcon.svg`，改完运行 `tools/make-icon.sh assets/AppIcon.svg` 重新生成 `AppIcon.icns`。
 
 ## 快捷键
 
@@ -119,9 +123,9 @@ cargo run --release -- ~/Pictures --debug-actions parent,tree-toggle:1,tree-open
 # 排序、筛选、多选：search:词 设置搜索，click: / cmd-click: / shift-click: 加格子序号模拟点击
 cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images,search:海边,clear,click:0,shift-click:3,cmd-click:1
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
-LUMEN_SLOW_ANIM=8 LUMEN_CACHE_DIR=/tmp/lumen-cache cargo run --release -- ~/Pictures
+IRIS_SLOW_ANIM=8 IRIS_CACHE_DIR=/tmp/iris-cache cargo run --release -- ~/Pictures
 # 打印启动、扫描和每次翻图的耗时；--debug-interval 调小动作间隔，模拟按住方向键
-LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-actions enter,next,next,next
+IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-actions enter,next,next,next
 ```
 
 ## 性能（M6 Mac mini，40 张 6000×4000 JPEG）
@@ -145,3 +149,4 @@ LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-act
 - [x] M7：按拍摄时间排序、升降序切换、只看图片 / 视频、文件名搜索（支持输入法）、网格多选、批量移到废纸篓 / 撤销 / 拷贝 / 在 Finder 中显示
 - [x] M8：看视频时左侧视频列表、只在视频之间切换、切换时先显示缩略图；全屏按钮、双击全屏、沉浸式全屏（控制栏自动隐藏、左边缘滑出列表）
 - [x] M9：网格左侧文件夹树（懒加载、自动展开到当前文件夹、监听子文件夹变化）、⌘↑ 上一级
+- [x] 改名 Iris（Ir），图标改成和 Lithium 一样的元素符号样式，旧数据自动迁移

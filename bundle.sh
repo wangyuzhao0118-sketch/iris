@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# 编译 release 版并打包成 target/Lumen.app。
+# 编译 release 版并打包成 target/Iris.app。
 # Info.plist 里声明能打开图片、视频和文件夹，Finder 的「打开方式」和拖到 Dock 图标都会用到。
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo build --release
-APP="target/Lumen.app"
+APP="target/Iris.app"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+# 改名前打出来的 Lumen.app：从「打开方式」里注销并删掉，免得 Finder 里出现两个
+if [ -d target/Lumen.app ]; then
+  "$LSREGISTER" -u target/Lumen.app >/dev/null 2>&1 || true
+  rm -rf target/Lumen.app
+fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/lumen "$APP/Contents/MacOS/lumen"
+cp target/release/iris "$APP/Contents/MacOS/iris"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
@@ -23,10 +29,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Lumen</string>
-  <key>CFBundleDisplayName</key><string>Lumen</string>
-  <key>CFBundleIdentifier</key><string>local.lumen</string>
-  <key>CFBundleExecutable</key><string>lumen</string>
+  <key>CFBundleName</key><string>Iris</string>
+  <key>CFBundleDisplayName</key><string>Iris</string>
+  <key>CFBundleIdentifier</key><string>local.iris</string>
+  <key>CFBundleExecutable</key><string>iris</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -44,5 +50,5 @@ PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 # 让 Finder 马上认出新的「打开方式」
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
+"$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
 echo "已生成：$(pwd)/$APP"

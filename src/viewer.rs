@@ -31,7 +31,7 @@ use crate::thumbcache;
 use crate::watch;
 
 actions!(
-    lumen,
+    iris,
     [
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
         SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
@@ -64,12 +64,12 @@ const FULL_CAP: u32 = 8192;
 const PRELOAD: usize = 2;
 /// 最大放大倍数（屏幕像素 / 原图像素）
 const MAX_SCALE: f32 = 32.;
-/// 计时调试：环境变量 `LUMEN_TIMING=1` 时在终端打印启动、扫描、翻图的耗时
+/// 计时调试：环境变量 `IRIS_TIMING=1` 时在终端打印启动、扫描、翻图的耗时
 pub static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LUMEN_TIMING").is_some())
+    *ON.get_or_init(|| std::env::var_os("IRIS_TIMING").is_some())
 }
 
 fn since_start() -> f64 {
@@ -1780,7 +1780,7 @@ impl Viewer {
             .window_control_area(WindowControlArea::Drag)
             .text_sm();
         let Some(dir) = &self.dir else {
-            return bar.child(div().text_color(theme::muted()).child("Lumen"));
+            return bar.child(div().text_color(theme::muted()).child("Iris"));
         };
         match self.mode {
             Mode::Grid => {
@@ -2422,7 +2422,7 @@ impl Render for Viewer {
             self.maybe_upgrade(cx);
         }
         let title = match (&self.dir, self.mode) {
-            (None, _) => "Lumen".to_string(),
+            (None, _) => "Iris".to_string(),
             (Some(_), Mode::Single) => self.entries.get(self.selected).map(|e| e.name.clone()).unwrap_or_default(),
             (Some(d), Mode::Grid) => d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         };

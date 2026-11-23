@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn subfolders() {
-        let dir = std::env::temp_dir().join(format!("lumen-tree-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iris-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["b10", "b9/深一层", "a", ".hidden", "Photos Library.photoslibrary/x"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn scan_and_sort() {
-        let dir = std::env::temp_dir().join(format!("lumen-lib-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("iris-lib-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub.jpg")).unwrap();
         std::fs::write(dir.join("b10.png"), b"xx").unwrap();
         std::fs::write(dir.join("b9.png"), b"xxx").unwrap();
