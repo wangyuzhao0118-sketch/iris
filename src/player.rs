@@ -21,7 +21,8 @@ use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
 use crate::superres::{self, SuperRes};
-use crate::{imageio, resume, theme};
+use crate::theme::{self, z};
+use crate::{imageio, resume};
 
 type Id = *mut Object;
 
@@ -810,8 +811,8 @@ impl VideoView {
 fn ctl(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .h(px(28.))
-        .min_w(px(30.))
+        .h(px(z(28.)))
+        .min_w(px(z(30.)))
         .px_2()
         .flex()
         .items_center()
@@ -859,7 +860,7 @@ impl VideoView {
                     .id("seek")
                     .px_3()
                     .pt_2()
-                    .h(px(18.))
+                    .h(px(z(18.)))
                     .flex()
                     .items_center()
                     .cursor_pointer()

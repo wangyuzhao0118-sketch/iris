@@ -26,6 +26,19 @@
 
 双击画面、按 F 或点控制栏的「全屏」进入全屏（单击画面还是暂停 / 播放，会等 0.25 秒确认不是双击）。全屏时没有顶栏，控制栏半透明地浮在画面下面，播放中鼠标 2 秒不动就和指针一起隐藏，一动就出来；鼠标碰到屏幕左边缘滑出视频列表，离开后收回，按 L 打开的则一直留着。Esc 退出全屏。看图时全屏同样不显示顶栏。
 
+## 设置（⌘,）
+
+菜单 Iris → 设置…，或按 ⌘,。单独一个小窗口，左边分类、右边选项，改了马上在主窗口生效，自动记住（和排序方式等一起存在 `~/Library/Application Support/Iris/prefs.txt`）。
+
+- **外观**
+  - 主题：深色 / 浅色 / 跟随系统，配色和 Lithium 同一套；跟随系统时切换系统外观会跟着变。
+  - 看图背景：跟随主题 / 纯黑 / 深灰 / 中性灰。单张看图、在窗口里播放视频时画面后面的颜色；全屏播放视频总是黑色。
+- **文字**
+  - 界面字体：系统里所有字体，每个名字用它自己的字体显示；缺字时中文自动用系统字体补上。
+  - 字号：小 / 标准 / 大 / 特大，文字和间距、侧栏行高一起缩放；下面有预览。
+
+每页右下角有「恢复默认」。
+
 ## 超分（MetalFX）
 
 视频分辨率比屏幕上的显示区域小时（比如在 4K / 2K 屏上看 720p、1080p），自动用 MetalFX 空间放大（`MTLFXSpatialScaler`）把画面放大到实际显示的像素尺寸，最多 3 倍；视频本来就够清楚时不处理。按 S 或点控制栏里的「超分」开关，方便对比。
@@ -104,6 +117,7 @@ cargo run --release -- ~/Pictures
 | 任意 | ⌘1 / ⌘2 / ⌘3 / ⌘4 | 按名称 / 拍摄时间 / 修改时间 / 大小排序（再按一次反过来） |
 | 任意 | ⌘O | 打开文件或文件夹 |
 | 任意 | F / ⌃⌘F | 全屏 |
+| 任意 | ⌘, | 设置（设置窗口里 ⌘W / Esc 关闭） |
 
 ## 调试
 
@@ -122,6 +136,8 @@ cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
 cargo run --release -- ~/Pictures --debug-actions parent,tree-toggle:1,tree-open:2
 # 排序、筛选、多选：search:词 设置搜索，click: / cmd-click: / shift-click: 加格子序号模拟点击
 cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images,search:海边,clear,click:0,shift-click:3,cmd-click:1
+# 设置：settings:look / settings:text 打开到某一页，look:项=值 直接改外观（theme=dark|light|system，stage=theme|black|dark|gray，size=s|m|l|xl，font=字体名|system）
+cargo run --release -- ~/Pictures --debug-actions settings:text,look:theme=light,look:size=l,settings:close
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
 IRIS_SLOW_ANIM=8 IRIS_CACHE_DIR=/tmp/iris-cache cargo run --release -- ~/Pictures
 # 打印启动、扫描和每次翻图的耗时；--debug-interval 调小动作间隔，模拟按住方向键
@@ -150,3 +166,4 @@ IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-acti
 - [x] M8：看视频时左侧视频列表、只在视频之间切换、切换时先显示缩略图；全屏按钮、双击全屏、沉浸式全屏（控制栏自动隐藏、左边缘滑出列表）
 - [x] M9：网格左侧文件夹树（懒加载、自动展开到当前文件夹、监听子文件夹变化）、⌘↑ 上一级
 - [x] 改名 Iris（Ir），图标改成和 Lithium 一样的元素符号样式，旧数据自动迁移
+- [x] 设置窗口（⌘,）：深色 / 浅色 / 跟随系统主题、看图背景、界面字体、字号

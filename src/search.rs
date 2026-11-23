@@ -10,7 +10,7 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 
-use crate::theme;
+use crate::theme::{self, z};
 
 actions!(
     search,
@@ -432,8 +432,8 @@ impl Render for SearchBox {
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.selecting = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.selecting = false))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .w(px(170.))
-            .h(px(24.))
+            .w(px(z(170.)))
+            .h(px(z(24.)))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -445,7 +445,7 @@ impl Render for SearchBox {
             .border_color(if focused { theme::accent() } else { theme::border() })
             .cursor(CursorStyle::IBeam)
             .text_xs()
-            .line_height(px(16.))
+            .line_height(px(z(16.)))
             .child(div().text_color(theme::faint()).child("⌕"))
             .child(div().flex_1().min_w_0().overflow_hidden().child(TextLine { input: cx.entity() }))
             .when(has_text, |d| {

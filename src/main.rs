@@ -13,6 +13,7 @@ mod prefs;
 mod thumbcache;
 mod resume;
 mod search;
+mod settings;
 mod superres;
 mod theme;
 mod viewer;
@@ -154,6 +155,7 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
 fn main() {
     viewer::START.get_or_init(Instant::now);
     prefs::migrate_from_lumen();
+    theme::set_look(prefs::load().look);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--selftest-decode") {
         return selftest_decode(&args[1..]);
@@ -270,9 +272,21 @@ fn main() {
         cx.bind_keys(search::bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
         // 只有一个窗口，关掉就退出（退出时播放器会记下播放位置）
-        cx.on_window_closed(|cx| cx.quit()).detach();
+        // 关掉主窗口就退出；只关设置窗口不退出
+        cx.on_window_closed(|cx| {
+            if !cx.windows().iter().any(|w| w.downcast::<Viewer>().is_some()) {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.on_action(|_: &settings::OpenSettings, cx| settings::open(cx));
+        cx.bind_keys(settings::bindings());
+        theme::set_system(cx.window_appearance());
         cx.set_menus(vec![
-            Menu { name: "Iris".into(), items: vec![MenuItem::action("退出 Iris", Quit)] },
+            Menu {
+                name: "Iris".into(),
+                items: vec![MenuItem::action("设置…", settings::OpenSettings), MenuItem::separator(), MenuItem::action("退出 Iris", Quit)],
+            },
             Menu {
                 name: "文件".into(),
                 items: vec![
@@ -333,6 +347,13 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    // 「跟随系统」：系统切换深浅色时重画
+                    window
+                        .observe_window_appearance(|window, cx| {
+                            theme::set_system(window.appearance());
+                            cx.refresh_windows();
+                        })
+                        .detach();
                     let v = cx.new(|cx| {
                         let mut v = Viewer::new(cx);
                         if let Some(p) = &open {
@@ -372,7 +393,8 @@ fn main() {
                         }
                         None => {
                             let cmd = name.trim().to_string();
-                            let ok = window.update(cx, |v, _, cx| v.debug_command(&cmd, cx)).unwrap_or(false);
+                            let ok = cx.update(|cx| settings::debug_command(&cmd, cx)).unwrap_or(false)
+                                || window.update(cx, |v, _, cx| v.debug_command(&cmd, cx)).unwrap_or(false);
                             if !ok {
                                 eprintln!("未知动作：{name}");
                                 continue;

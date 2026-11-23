@@ -1,11 +1,12 @@
-//! 记住排序方式、显示的类型和两个侧栏的开关，下次打开还是一样。
+//! 记住排序方式、显示的类型、两个侧栏的开关和外观设置，下次打开还是一样。
 //!
 //! 存在 `~/Library/Application Support/Iris/prefs.txt`，每行 `名字=值`。
 use std::path::PathBuf;
 
 use crate::library::{Show, SortKey};
+use crate::theme::{self, Look};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Prefs {
     pub sort: SortKey,
     pub reverse: bool,
@@ -14,11 +15,13 @@ pub struct Prefs {
     pub sidebar: bool,
     /// 网格左边的文件夹树
     pub tree: bool,
+    /// 主题、看图背景、字体、字号
+    pub look: Look,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sort: SortKey::Name, reverse: false, show: Show::All, sidebar: true, tree: true }
+        Prefs { sort: SortKey::Name, reverse: false, show: Show::All, sidebar: true, tree: true, look: Look::default() }
     }
 }
 
@@ -38,6 +41,10 @@ fn parse(text: &str) -> Prefs {
             "show" => p.show = Show::from_id(v).unwrap_or(p.show),
             "sidebar" => p.sidebar = v != "0",
             "tree" => p.tree = v != "0",
+            "theme" => p.look.mode = theme::Mode::from_id(v).unwrap_or(p.look.mode),
+            "stage" => p.look.stage = theme::Stage::from_id(v).unwrap_or(p.look.stage),
+            "font" if !v.is_empty() => p.look.font = v.to_string(),
+            "size" => p.look.size = theme::Size::from_id(v).unwrap_or(p.look.size),
             _ => {}
         }
     }
@@ -45,7 +52,19 @@ fn parse(text: &str) -> Prefs {
 }
 
 fn render(p: &Prefs) -> String {
-    format!("sort={}\nreverse={}\nshow={}\nsidebar={}\ntree={}\n", p.sort.id(), p.reverse as u8, p.show.id(), p.sidebar as u8, p.tree as u8)
+    let l = &p.look;
+    format!(
+        "sort={}\nreverse={}\nshow={}\nsidebar={}\ntree={}\ntheme={}\nstage={}\nfont={}\nsize={}\n",
+        p.sort.id(),
+        p.reverse as u8,
+        p.show.id(),
+        p.sidebar as u8,
+        p.tree as u8,
+        l.mode.id(),
+        l.stage.id(),
+        l.font,
+        l.size.id()
+    )
 }
 
 /// 改名前叫 Lumen：把旧目录（缩略图缓存、播放位置、设置）搬到 Iris 下；新目录已经有了就不动
@@ -109,7 +128,8 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let p = Prefs { sort: SortKey::Taken, reverse: true, show: Show::Videos, sidebar: false, tree: false };
+        let look = Look { mode: theme::Mode::System, stage: theme::Stage::Gray, font: "PingFang SC".into(), size: theme::Size::Large };
+        let p = Prefs { sort: SortKey::Taken, reverse: true, show: Show::Videos, sidebar: false, tree: false, look };
         assert_eq!(parse(&render(&p)), p);
         assert_eq!(parse("sort=什么\nshow=images\n乱写"), Prefs { show: Show::Images, ..Prefs::default() });
         assert_eq!(parse(""), Prefs::default());

@@ -25,7 +25,7 @@ use crate::meta;
 use crate::player::{self, VideoView, fmt_time};
 use crate::prefs::{self, Prefs};
 use crate::search::{SearchBox, SearchEvent};
-use crate::theme;
+use crate::theme::{self, z};
 use crate::superres;
 use crate::thumbcache;
 use crate::watch;
@@ -209,6 +209,10 @@ pub struct Viewer {
     drag: Option<(Point<Pixels>, Point<Pixels>)>,
     /// 上一帧的舞台大小和缩放系数，缩放计算要用
     stage: Size<Pixels>,
+    /// 当前顶栏高度（全屏看单张时为 0），换算鼠标位置用
+    bar_h: Pixels,
+    /// 画了多少帧（调试用，确认改外观后有没有重画）
+    renders: u64,
     scale_factor: f32,
     title: String,
     video: Entity<VideoView>,
@@ -311,6 +315,8 @@ impl Viewer {
             pan: Point::default(),
             drag: None,
             stage: size(px(1200.), px(800.)),
+            bar_h: px(BAR_H),
+            renders: 0,
             scale_factor: 2.0,
             title: String::new(),
             video: cx.new(VideoView::new),
@@ -359,7 +365,8 @@ impl Viewer {
             })
             .collect();
         format!(
-            "mode={:?} 全屏={} 侧栏={} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            "renders={} mode={:?} 全屏={} 侧栏={} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            self.renders,
             self.mode,
             self.fullscreen,
             self.side_state,
@@ -679,7 +686,7 @@ impl Viewer {
     }
 
     fn save_prefs(&self) {
-        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show, sidebar: self.show_sidebar, tree: self.show_tree });
+        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show, sidebar: self.show_sidebar, tree: self.show_tree, look: theme::look() });
     }
 
     /// 排序方式或筛选条件变了：用现有的文件重新排一遍
@@ -1000,7 +1007,7 @@ impl Viewer {
         };
         div()
             .id("info")
-            .w(px(INFO_W))
+            .w(px(z(INFO_W)))
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
@@ -1657,7 +1664,7 @@ impl Viewer {
 
     /// 窗口坐标 → 相对舞台中心
     fn stage_point(&self, p: Point<Pixels>) -> Point<Pixels> {
-        point(p.x - self.stage.width / 2., p.y - px(BAR_H) - self.stage.height / 2.)
+        point(p.x - self.stage.width / 2., p.y - self.bar_h - self.stage.height / 2.)
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
@@ -1766,7 +1773,7 @@ impl Viewer {
 
     fn bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut bar = div()
-            .h(px(BAR_H))
+            .h(px(z(BAR_H)))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1985,7 +1992,7 @@ impl Viewer {
             )
             .child(
                 div()
-                    .h(px(LABEL_H - 4.))
+                    .h(px(z(LABEL_H - 4.)))
                     .px_1()
                     .text_xs()
                     .text_center()
@@ -2129,7 +2136,7 @@ impl Viewer {
         .pb_2();
         div()
             .id("tree-side")
-            .w(px(TREE_W))
+            .w(px(z(TREE_W)))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -2155,10 +2162,10 @@ impl Viewer {
         div()
             .id(("tree-row", i))
             .w_full()
-            .h(px(TREE_ROW_H))
+            .h(px(z(TREE_ROW_H)))
             .flex()
             .items_center()
-            .pl(px(8. + TREE_INDENT * row.depth as f32))
+            .pl(px(z(8. + TREE_INDENT * row.depth as f32)))
             .pr_2()
             .gap_1()
             .text_xs()
@@ -2174,7 +2181,7 @@ impl Viewer {
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
-                    .text_size(px(9.))
+                    .text_size(px(z(9.)))
                     .text_color(theme::muted())
                     .hover(|s| s.text_color(theme::text()))
                     .child(if !has_sub { "" } else if expanded { "▼" } else { "▶" })
@@ -2244,7 +2251,7 @@ impl Viewer {
         .flex_1();
         div()
             .id("video-side")
-            .w(px(SIDE_W))
+            .w(px(z(SIDE_W)))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -2272,7 +2279,7 @@ impl Viewer {
             .id(("video-row", i))
             .w_full()
             .overflow_hidden()
-            .h(px(SIDE_ROW_H))
+            .h(px(z(SIDE_ROW_H)))
             .px_2()
             .flex()
             .items_center()
@@ -2284,8 +2291,8 @@ impl Viewer {
             .when(!current, |d| d.hover(|s| s.bg(theme::hover())))
             .child(
                 div()
-                    .w(px(84.))
-                    .h(px(48.))
+                    .w(px(z(84.)))
+                    .h(px(z(48.)))
                     .flex_shrink_0()
                     .relative()
                     .rounded(px(4.))
@@ -2307,7 +2314,7 @@ impl Viewer {
                                 .px(px(3.))
                                 .rounded(px(3.))
                                 .bg(gpui::black().opacity(0.65))
-                                .text_size(px(10.))
+                                .text_size(px(z(10.)))
                                 .text_color(gpui::white())
                                 .child(fmt_time(s)),
                         )
@@ -2329,7 +2336,7 @@ impl Viewer {
                             .text_color(if current { theme::text() } else { theme::muted() })
                             .child(e.name.clone()),
                     )
-                    .child(div().text_size(px(10.)).text_color(if current { theme::accent() } else { theme::faint() }).child(sub)),
+                    .child(div().text_size(px(z(10.))).text_color(if current { theme::accent() } else { theme::faint() }).child(sub)),
             )
             .on_click(cx.listener(move |v, _, window, cx| {
                 window.focus(&v.focus);
@@ -2380,12 +2387,15 @@ fn button(id: SharedString, label: impl Into<SharedString>, active: bool) -> gpu
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_start = Instant::now();
+        self.renders += 1;
+        // 字号：整个界面（文字和以 rem 为单位的间距）一起缩放
+        window.set_rem_size(px(16. * theme::scale()));
         if std::mem::take(&mut self.want_focus) {
             window.focus(&self.focus);
         }
         let searching = self.search.focus_handle(cx).is_focused(window);
         let vp = window.viewport_size();
-        let panel_w = if self.show_info { px(INFO_W) } else { px(0.) };
+        let panel_w = if self.show_info { px(z(INFO_W)) } else { px(0.) };
         // 全屏看单张 / 视频时不要顶栏；看视频时左边是视频列表（全屏时鼠标移到左边缘才滑出）
         let fs = window.is_fullscreen();
         if fs != self.fullscreen {
@@ -2395,7 +2405,7 @@ impl Render for Viewer {
         }
         let video_mode = self.mode == Mode::Single && self.current_is_video();
         let hide_bar = fs && self.mode == Mode::Single;
-        let narrow = vp.width < px(SIDE_MIN_WINDOW);
+        let narrow = vp.width < px(z(SIDE_MIN_WINDOW));
         self.narrow = narrow;
         let side_docked = video_mode && self.show_sidebar && !fs && !narrow;
         let tree_docked = self.mode == Mode::Grid && self.dir.is_some() && self.show_tree && !narrow;
@@ -2406,8 +2416,9 @@ impl Render for Viewer {
             _ if video_mode && self.show_sidebar && !fs && narrow => "窄",
             _ => "无",
         };
-        let side_w = if side_docked { px(SIDE_W) } else if tree_docked { px(TREE_W) } else { px(0.) };
-        let bar_h = if hide_bar { px(0.) } else { px(BAR_H) };
+        let side_w = if side_docked { px(z(SIDE_W)) } else if tree_docked { px(z(TREE_W)) } else { px(0.) };
+        let bar_h = if hide_bar { px(0.) } else { px(z(BAR_H)) };
+        self.bar_h = bar_h;
         let stage = size((vp.width - panel_w - side_w).max(px(1.)), (vp.height - bar_h).max(px(1.)));
         if self.show_info {
             self.request_info(cx);
@@ -2480,7 +2491,7 @@ impl Render for Viewer {
             .flex_col()
             .bg(theme::bg())
             .text_color(theme::text())
-            .font_family(".SystemUIFont")
+            .font_family(theme::font())
             .track_focus(&self.focus)
             // 在搜索框里打字时，网格的单键快捷键（I、F、空格、方向键…）不能生效
             .key_context(match self.mode {
@@ -2530,7 +2541,7 @@ impl Render for Viewer {
                     v.peek = true;
                     v.scroll_side();
                     cx.notify();
-                } else if v.peek && !v.peek_pinned && x > SIDE_W + 40. {
+                } else if v.peek && !v.peek_pinned && x > z(SIDE_W) + 40. {
                     v.peek = false;
                     cx.notify();
                 }
