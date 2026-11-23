@@ -66,17 +66,55 @@ pub fn put_back(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::rename(from, to).map_err(|e| e.to_string())
 }
 
-/// 打开 Finder 窗口并选中这个文件
-pub fn reveal(path: &Path) {
+/// 路径列表 → NSArray<NSURL>（autorelease）
+unsafe fn url_array(paths: &[PathBuf]) -> Id {
+    unsafe {
+        let arr: Id = msg_send![class!(NSMutableArray), array];
+        for p in paths {
+            let url = file_url(p);
+            if !url.is_null() {
+                let _: () = msg_send![arr, addObject: url];
+            }
+        }
+        arr
+    }
+}
+
+/// 打开 Finder 窗口并选中这些文件
+pub fn reveal(paths: &[PathBuf]) {
     unsafe {
         let pool: Id = msg_send![class!(NSAutoreleasePool), new];
-        let url = file_url(path);
-        if !url.is_null() {
-            let urls: Id = msg_send![class!(NSArray), arrayWithObject: url];
+        let urls = url_array(paths);
+        let n: usize = msg_send![urls, count];
+        if n > 0 {
             let ws: Id = msg_send![class!(NSWorkspace), sharedWorkspace];
             let _: () = msg_send![ws, activateFileViewerSelectingURLs: urls];
         }
         let _: () = msg_send![pool, drain];
+    }
+}
+
+/// 把文件放到剪贴板（和 Finder 里 ⌘C 一样）：可以粘贴到 Finder 复制文件，或者贴进聊天软件发送
+pub fn copy_files(paths: &[PathBuf]) -> bool {
+    unsafe {
+        let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+        let pb: Id = msg_send![class!(NSPasteboard), generalPasteboard];
+        let ok = write_files(pb, paths);
+        let _: () = msg_send![pool, drain];
+        ok
+    }
+}
+
+unsafe fn write_files(pb: Id, paths: &[PathBuf]) -> bool {
+    unsafe {
+        let urls = url_array(paths);
+        let n: usize = msg_send![urls, count];
+        if n == 0 {
+            return false;
+        }
+        let _: isize = msg_send![pb, clearContents];
+        let ok: BOOL = msg_send![pb, writeObjects: urls];
+        ok != NO
     }
 }
 
@@ -96,5 +134,28 @@ mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), b"hello");
         assert!(trash(&dir.join("不存在.jpg")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 用一个临时的剪贴板测试，不动系统剪贴板
+    #[test]
+    fn clipboard() {
+        let a = std::env::temp_dir().join("lumen 剪贴板 a.txt");
+        std::fs::write(&a, b"a").unwrap();
+        let a = std::fs::canonicalize(&a).unwrap();
+        unsafe {
+            let pool: Id = msg_send![class!(NSAutoreleasePool), new];
+            let pb: Id = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            assert!(write_files(pb, &[a.clone()]));
+            let classes: Id = msg_send![class!(NSArray), arrayWithObject: class!(NSURL)];
+            let items: Id = msg_send![pb, readObjectsForClasses: classes options: std::ptr::null_mut::<Object>()];
+            let n: usize = msg_send![items, count];
+            assert_eq!(n, 1);
+            let u: Id = msg_send![items, objectAtIndex: 0usize];
+            assert_eq!(url_path(u), Some(a.clone()));
+            assert!(!write_files(pb, &[]));
+            let _: () = msg_send![pb, releaseGlobally];
+            let _: () = msg_send![pool, drain];
+        }
+        std::fs::remove_file(&a).unwrap();
     }
 }

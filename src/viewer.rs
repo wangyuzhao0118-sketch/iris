@@ -12,17 +12,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnimationExt, App, Bounds, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    PathPromptOptions, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Size, Task,
+    AnimationExt, App, Bounds, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, PathPromptOptions, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Size, Subscription, Task,
     UniformListScrollHandle, Window, WindowControlArea, actions, div, img, point, prelude::*, px, size, uniform_list,
 };
 
 use crate::anim;
 use crate::imageio;
-use crate::library::{self, Entry, Kind, SortKey, fmt_bytes};
+use crate::library::{self, Entry, Kind, Show, SortKey, fmt_bytes};
 use crate::macos;
 use crate::meta;
 use crate::player::{self, VideoView, fmt_time};
+use crate::prefs::{self, Prefs};
+use crate::search::{SearchBox, SearchEvent};
 use crate::theme;
 use crate::superres;
 use crate::thumbcache;
@@ -32,7 +34,9 @@ actions!(
     lumen,
     [
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
-        SortModified, SortSize, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash, Reveal, ToggleInfo, ToggleSuperRes
+        SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
+        ExtendNext, ExtendUp, ExtendDown, CopyFiles, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
+        Reveal, ToggleInfo, ToggleSuperRes
     ]
 );
 
@@ -120,8 +124,29 @@ enum Big {
 pub struct Viewer {
     focus: FocusHandle,
     dir: Option<PathBuf>,
+    /// 文件夹里的全部文件（已排序）；`entries` 是筛选后显示出来的那些，下标都指 `entries`
+    all: Vec<Entry>,
     entries: Vec<Entry>,
     sort: SortKey,
+    /// 把默认排序方向反过来
+    reverse: bool,
+    /// 只看图片 / 只看视频
+    show: Show,
+    /// 搜索框里的文字
+    query: String,
+    search: Entity<SearchBox>,
+    _search_sub: Subscription,
+    /// 网格里多选的文件（空表示只选了当前这一个）；Shift 选一段时的起点
+    marked: HashSet<PathBuf>,
+    anchor: Option<PathBuf>,
+    /// 读过的拍摄时间（按修改时间判断是否过期），以及是否正在读
+    taken: HashMap<PathBuf, (std::time::SystemTime, Option<i64>)>,
+    taken_busy: bool,
+    _taken_task: Option<Task<()>>,
+    /// 正在移到废纸篓（后台做，期间再按 ⌘⌫ 不理）
+    trashing: bool,
+    /// 下一帧把焦点还给网格（搜索框按回车 / Esc 之后）
+    want_focus: bool,
     error: Option<String>,
     mode: Mode,
     selected: usize,
@@ -152,8 +177,8 @@ pub struct Viewer {
     switch_at: Instant,
     switch_dir: f32,
     prev_img: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
-    /// 移到废纸篓的记录（原路径，废纸篓里的路径），⌘Z 按顺序放回
-    trashed: Vec<(PathBuf, PathBuf)>,
+    /// 移到废纸篓的记录：每次操作一批（原路径，废纸篓里的路径），⌘Z 按批放回
+    trashed: Vec<Vec<(PathBuf, PathBuf)>>,
     /// 底部的提示（文字，序号：每条新提示重新播放出现动画）
     notice: Option<(String, u64)>,
     notice_seq: u64,
@@ -184,11 +209,39 @@ impl Focusable for Viewer {
 
 impl Viewer {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let p = prefs::load();
+        let search = cx.new(SearchBox::new);
+        let sub = cx.subscribe(&search, |v, _, ev: &SearchEvent, cx| match ev {
+            SearchEvent::Changed(q) => v.set_query(q.clone(), cx),
+            SearchEvent::Cancel => {
+                v.search.update(cx, |s, cx| s.set_text("", cx));
+                v.set_query(String::new(), cx);
+                v.want_focus = true;
+                cx.notify();
+            }
+            SearchEvent::Done => {
+                v.want_focus = true;
+                cx.notify();
+            }
+        });
         Viewer {
             focus: cx.focus_handle(),
             dir: None,
+            all: Vec::new(),
             entries: Vec::new(),
-            sort: SortKey::Name,
+            sort: p.sort,
+            reverse: p.reverse,
+            show: p.show,
+            query: String::new(),
+            search,
+            _search_sub: sub,
+            marked: HashSet::new(),
+            anchor: None,
+            taken: HashMap::new(),
+            taken_busy: false,
+            _taken_task: None,
+            trashing: false,
+            want_focus: false,
             error: None,
             mode: Mode::Grid,
             selected: 0,
@@ -236,10 +289,23 @@ impl Viewer {
         let v = self.video.read(cx);
         let ready = self.thumbs.values().filter(|t| matches!(t, Thumb::Ready { .. })).count();
         let sharp = self.sharp.as_ref().map(|s| format!("{:.2?}", s.frac)).unwrap_or_else(|| "无".into());
+        let mut marked: Vec<&str> = self.entries.iter().filter(|e| self.marked.contains(&e.path)).map(|e| e.name.as_str()).collect();
+        if marked.len() > 6 {
+            marked.truncate(6);
+            marked.push("…");
+        }
+        let order: Vec<&str> = self.entries.iter().take(8).map(|e| e.name.as_str()).collect();
         format!(
-            "mode={:?} n={} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            "mode={:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
             self.mode,
             self.entries.len(),
+            self.all.len(),
+            self.sort.id(),
+            if self.reverse { "↺" } else { "" },
+            self.show.id(),
+            self.query,
+            self.marked.len(),
+            marked,
             self.selected,
             self.zoom,
             v.debug_state()
@@ -280,23 +346,24 @@ impl Viewer {
         self.generation += 1;
         let generation = self.generation;
         self.dir = Some(dir.clone());
+        self.all.clear();
         self.entries.clear();
+        self.marked.clear();
+        self.anchor = None;
+        self.trashed.clear();
+        self.query.clear();
+        self.search.update(cx, |s, cx| s.set_text("", cx));
         self.error = None;
         self.mode = Mode::Grid;
         self.selected = 0;
         self.sync_video(cx);
-        let sort = self.sort;
         self._rescan = None;
         self.start_watch(&dir, cx);
         cx.notify();
         self._scan = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut e = library::scan(&dir)?;
-                    library::sort(&mut e, sort);
-                    Ok::<_, std::io::Error>(e)
-                })
+                .spawn(async move { library::scan(&dir) })
                 .await;
             this.update(cx, |v, cx| {
                 if v.generation != generation {
@@ -307,12 +374,16 @@ impl Viewer {
                         if timing() {
                             eprintln!("timing scan: {} 个文件，启动后 {:.1} ms", entries.len(), since_start());
                         }
-                        v.entries = entries;
-                        if let Some(f) = &file {
-                            if let Some(i) = v.entries.iter().position(|e| &e.path == f) {
-                                v.selected = i;
-                                v.set_mode(Mode::Single, cx);
+                        // 打开的文件被「只看图片 / 视频」筛掉了：先显示全部
+                        if let Some(e) = file.as_ref().and_then(|f| entries.iter().find(|e| &e.path == f)) {
+                            if !library::matches(e, v.show, "") {
+                                v.show = Show::All;
                             }
+                        }
+                        v.selected = 0;
+                        v.apply_entries(entries, file.clone(), cx);
+                        if file.is_some() && v.entries.get(v.selected).map(|e| &e.path) == file.as_ref() {
+                            v.set_mode(Mode::Single, cx);
                         }
                         v.grid_scroll.scroll_to_item(v.selected / v.cols.max(1), ScrollStrategy::Top);
                     }
@@ -354,18 +425,87 @@ impl Viewer {
         self.upgrading.clear();
     }
 
+    /// 换排序方式；再点一次当前的方式就反过来
     fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
         if self.sort == key {
+            self.reverse = !self.reverse;
+        } else {
+            self.sort = key;
+            self.reverse = false;
+        }
+        self.save_prefs();
+        self.relist(cx);
+        self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top);
+    }
+
+    fn reverse_sort(&mut self, cx: &mut Context<Self>) {
+        self.set_sort(self.sort, cx);
+    }
+
+    fn set_show(&mut self, show: Show, cx: &mut Context<Self>) {
+        if self.show == show {
             return;
         }
-        let current = self.entries.get(self.selected).map(|e| e.path.clone());
-        self.sort = key;
-        library::sort(&mut self.entries, key);
-        if let Some(p) = current {
-            self.selected = self.entries.iter().position(|e| e.path == p).unwrap_or(0);
-        }
+        self.show = show;
+        self.save_prefs();
+        self.relist(cx);
         self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top);
-        cx.notify();
+    }
+
+    fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
+        if self.query == q {
+            return;
+        }
+        self.query = q;
+        // 搜索只在网格里用
+        if self.mode == Mode::Single {
+            self.set_mode(Mode::Grid, cx);
+        }
+        self.relist(cx);
+        self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Top);
+    }
+
+    fn save_prefs(&self) {
+        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show });
+    }
+
+    /// 排序方式或筛选条件变了：用现有的文件重新排一遍
+    fn relist(&mut self, cx: &mut Context<Self>) {
+        let all = std::mem::take(&mut self.all);
+        self.apply_entries(all, None, cx);
+    }
+
+    /// 按拍摄时间排序时，后台读还没读过的图片的 EXIF 时间，读完重新排
+    fn ensure_taken(&mut self, cx: &mut Context<Self>) {
+        if self.taken_busy || self.sort != SortKey::Taken {
+            return;
+        }
+        let todo: Vec<(PathBuf, std::time::SystemTime)> = self
+            .all
+            .iter()
+            .filter(|e| e.kind == Kind::Image && self.taken.get(&e.path).is_none_or(|(m, _)| *m != e.mtime))
+            .map(|e| (e.path.clone(), e.mtime))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.taken_busy = true;
+        self._taken_task = Some(cx.spawn(async move |this, cx| {
+            let t = Instant::now();
+            let n = todo.len();
+            let got = cx.background_executor().spawn(async move { read_taken(todo) }).await;
+            this.update(cx, |v, cx| {
+                if timing() {
+                    eprintln!("timing taken: {n} 张图片的拍摄时间 {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+                v.taken_busy = false;
+                for (p, m, t) in got {
+                    v.taken.insert(p, (m, t));
+                }
+                v.relist(cx);
+            })
+            .ok();
+        }));
     }
 
     /// 文件夹里有变化就重新扫描（FSEvents 已经把 0.3 秒内的变化合成一批）
@@ -410,11 +550,15 @@ impl Viewer {
     }
 
     /// 换上新的文件列表，尽量保持选中的文件不变；没了的、改过的文件释放掉它的图
-    fn apply_entries(&mut self, mut entries: Vec<Entry>, prefer: Option<PathBuf>, cx: &mut Context<Self>) {
-        library::sort(&mut entries, self.sort);
-        let fresh: HashMap<&Path, (u64, std::time::SystemTime)> = entries.iter().map(|e| (e.path.as_path(), (e.size, e.mtime))).collect();
+    /// 换上新的文件列表（全部文件），排序、筛选，尽量保持选中的文件不变；没了的、改过的文件释放掉它的图
+    fn apply_entries(&mut self, mut all: Vec<Entry>, prefer: Option<PathBuf>, cx: &mut Context<Self>) {
+        for e in &mut all {
+            e.taken = self.taken.get(&e.path).filter(|(m, _)| *m == e.mtime).and_then(|(_, t)| *t);
+        }
+        library::sort(&mut all, self.sort, self.reverse);
+        let fresh: HashMap<&Path, (u64, std::time::SystemTime)> = all.iter().map(|e| (e.path.as_path(), (e.size, e.mtime))).collect();
         let stale: Vec<PathBuf> = self
-            .entries
+            .all
             .iter()
             .filter(|e| fresh.get(e.path.as_path()) != Some(&(e.size, e.mtime)))
             .map(|e| e.path.clone())
@@ -431,7 +575,12 @@ impl Viewer {
         }
         let old = self.entries.get(self.selected).map(|e| e.path.clone());
         let want = prefer.or_else(|| old.clone());
-        self.entries = entries;
+        self.all = all;
+        let (show, query) = (self.show, self.query.as_str());
+        self.entries = self.all.iter().filter(|e| library::matches(e, show, query)).cloned().collect();
+        // 多选里被筛掉或者已经没了的文件去掉，免得对看不见的文件操作
+        let visible: HashSet<&Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
+        self.marked.retain(|p| visible.contains(p.as_path()));
         self.selected = match want.and_then(|w| self.entries.iter().position(|e| e.path == w)) {
             Some(i) => i,
             // 选中的文件没了：停在原来的位置（也就是它后面那个）
@@ -450,6 +599,7 @@ impl Viewer {
             self.ensure_big(cx);
         }
         self.sync_video(cx);
+        self.ensure_taken(cx);
         cx.notify();
     }
 
@@ -467,53 +617,118 @@ impl Viewer {
         cx.notify();
     }
 
-    /// ⌘⌫：把选中的文件移到废纸篓，列表里马上去掉
-    fn trash_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(e) = self.entries.get(self.selected).cloned() else { return };
-        // 正在播放的视频先关掉（顺便记下位置）
-        if self.video.read(cx).path() == Some(e.path.as_path()) {
-            self.video.update(cx, |v, cx| v.close(cx));
-        }
-        match macos::trash(&e.path) {
-            Ok(to) => {
-                self.trashed.push((e.path.clone(), to));
-                let rest: Vec<Entry> = self.entries.iter().filter(|x| x.path != e.path).cloned().collect();
-                self.apply_entries(rest, None, cx);
-                self.show_notice(format!("已把「{}」移到废纸篓　⌘Z 撤销", e.name), cx);
-            }
-            Err(err) => self.show_notice(format!("移到废纸篓失败：{err}"), cx),
+    /// 要操作的文件：网格里多选了就是选中的那些，否则是当前这一个
+    fn chosen(&self) -> Vec<Entry> {
+        if self.mode == Mode::Grid && !self.marked.is_empty() {
+            self.entries.iter().filter(|e| self.marked.contains(&e.path)).cloned().collect()
+        } else {
+            self.entries.get(self.selected).cloned().into_iter().collect()
         }
     }
 
-    /// ⌘Z：把最近移到废纸篓的文件放回去
+    /// ⌘⌫：把选中的文件移到废纸篓（后台做），列表里去掉
+    fn trash_selected(&mut self, cx: &mut Context<Self>) {
+        let list = self.chosen();
+        if list.is_empty() || self.trashing {
+            return;
+        }
+        // 正在播放的视频先关掉（顺便记下位置）
+        if self.video.read(cx).path().is_some_and(|p| list.iter().any(|e| e.path == p)) {
+            self.video.update(cx, |v, cx| v.close(cx));
+        }
+        self.trashing = true;
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let res: Vec<(Entry, Result<PathBuf, String>)> =
+                cx.background_executor().spawn(async move { list.into_iter().map(|e| { let r = macos::trash(&e.path); (e, r) }).collect() }).await;
+            this.update(cx, |v, cx| v.trash_done(res, generation, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn trash_done(&mut self, res: Vec<(Entry, Result<PathBuf, String>)>, generation: u64, cx: &mut Context<Self>) {
+        self.trashing = false;
+        let mut batch = Vec::new();
+        let mut errors = Vec::new();
+        for (e, r) in &res {
+            match r {
+                Ok(to) => batch.push((e.path.clone(), to.clone())),
+                Err(err) => errors.push(format!("「{}」{err}", e.name)),
+            }
+        }
+        let done = batch.len();
+        if done > 0 {
+            let gone: HashSet<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+            self.trashed.push(batch);
+            if self.generation == generation {
+                self.marked.clear();
+                let rest: Vec<Entry> = self.all.iter().filter(|x| !gone.contains(&x.path)).cloned().collect();
+                self.apply_entries(rest, None, cx);
+            }
+        }
+        let text = match (done, errors.len()) {
+            (1, 0) => format!("已把「{}」移到废纸篓　⌘Z 撤销", res[0].0.name),
+            (n, 0) => format!("已把 {n} 个文件移到废纸篓　⌘Z 撤销"),
+            (0, _) => format!("移到废纸篓失败：{}", errors[0]),
+            (n, m) => format!("{n} 个已移到废纸篓，{m} 个失败：{}", errors[0]),
+        };
+        self.show_notice(text, cx);
+    }
+
+    /// ⌘Z：把最近一次移到废纸篓的文件放回去
     fn undo_trash(&mut self, cx: &mut Context<Self>) {
-        let Some((orig, from)) = self.trashed.pop() else {
+        let Some(batch) = self.trashed.pop() else {
             self.show_notice("没有可以撤销的操作", cx);
             return;
         };
-        let name = orig.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match macos::put_back(&from, &orig) {
-            Ok(()) => {
-                // 放回的文件在当前文件夹里就重新扫描并选中它
-                if orig.parent() == self.dir.as_deref() {
-                    self.rescan(Some(orig), cx);
-                }
-                self.show_notice(format!("已放回「{name}」"), cx);
+        let mut back = Vec::new();
+        let mut errors = Vec::new();
+        for (orig, from) in &batch {
+            let name = orig.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match macos::put_back(from, orig) {
+                Ok(()) => back.push(orig.clone()),
+                Err(err) => errors.push(format!("「{name}」{err}")),
             }
-            Err(err) => self.show_notice(format!("放回「{name}」失败：{err}"), cx),
         }
+        // 放回的文件在当前文件夹里就重新扫描，选中第一个，多个的话一起选上
+        let here: Vec<PathBuf> = back.iter().filter(|p| p.parent() == self.dir.as_deref()).cloned().collect();
+        if !here.is_empty() {
+            if here.len() > 1 && self.mode == Mode::Grid {
+                self.marked = here.iter().cloned().collect();
+            }
+            self.rescan(here.first().cloned(), cx);
+        }
+        let text = match (back.len(), errors.len()) {
+            (1, 0) => format!("已放回「{}」", back[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            (n, 0) => format!("已放回 {n} 个文件"),
+            (0, _) => format!("放回失败：{}", errors[0]),
+            (n, m) => format!("放回 {n} 个，{m} 个失败：{}", errors[0]),
+        };
+        self.show_notice(text, cx);
     }
 
     fn reveal_selected(&mut self, cx: &mut Context<Self>) {
-        match self.entries.get(self.selected) {
-            Some(e) => macos::reveal(&e.path),
-            None => {
-                if let Some(d) = &self.dir {
-                    macos::reveal(d);
-                }
-            }
+        let paths: Vec<PathBuf> = self.chosen().into_iter().map(|e| e.path).collect();
+        if !paths.is_empty() {
+            macos::reveal(&paths);
+        } else if let Some(d) = &self.dir {
+            macos::reveal(std::slice::from_ref(d));
         }
         cx.notify();
+    }
+
+    /// ⌘C：把选中的文件放到剪贴板
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self.chosen().into_iter().map(|e| e.path).collect();
+        if paths.is_empty() {
+            return;
+        }
+        if macos::copy_files(&paths) {
+            let what = if paths.len() == 1 { "已复制文件".to_string() } else { format!("已复制 {} 个文件", paths.len()) };
+            self.show_notice(format!("{what}，可以粘贴到 Finder 或聊天窗口"), cx);
+        } else {
+            self.show_notice("复制失败", cx);
+        }
     }
 
     fn toggle_info(&mut self, cx: &mut Context<Self>) {
@@ -816,13 +1031,123 @@ impl Viewer {
         Some((img.clone(), Bounds { origin, size: d }))
     }
 
+    /// 方向键：移到相邻的文件；网格里会取消多选
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         let n = self.entries.len() as isize;
         if n == 0 {
             return;
         }
+        if self.mode == Mode::Grid {
+            self.marked.clear();
+            self.anchor = None;
+        }
         let i = (self.selected as isize + delta).clamp(0, n - 1);
         self.select(i as usize, cx);
+        cx.notify();
+    }
+
+    fn index_of(&self, p: &Path) -> Option<usize> {
+        self.entries.iter().position(|e| e.path == p)
+    }
+
+    /// 选中从起点到 `i` 的一段（Shift + 点击 / 方向键）
+    fn mark_range_to(&mut self, i: usize) {
+        if self.anchor.is_none() {
+            self.anchor = self.entries.get(self.selected).map(|e| e.path.clone());
+        }
+        let a = self.anchor.as_deref().and_then(|p| self.index_of(p)).unwrap_or(self.selected);
+        let (lo, hi) = (a.min(i), a.max(i));
+        self.marked = self.entries[lo..=hi].iter().map(|e| e.path.clone()).collect();
+    }
+
+    /// 点击格子：⌘ 加选 / 取消，⇧ 选一段，普通点击只选这一个，双击打开
+    pub fn click_tile(&mut self, i: usize, mods: Modifiers, clicks: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.entries.get(i).map(|e| e.path.clone()) else { return };
+        if mods.platform {
+            if self.marked.is_empty() {
+                if let Some(cur) = self.entries.get(self.selected) {
+                    self.marked.insert(cur.path.clone());
+                }
+            }
+            if !self.marked.remove(&path) {
+                self.marked.insert(path.clone());
+            }
+            self.anchor = Some(path);
+            self.select(i, cx);
+        } else if mods.shift {
+            self.mark_range_to(i);
+            self.select(i, cx);
+        } else {
+            self.marked.clear();
+            self.anchor = Some(path);
+            self.select(i, cx);
+            if clicks >= 2 {
+                self.set_mode(Mode::Single, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shift + 方向键：把选择扩展到相邻的文件
+    fn extend(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n = self.entries.len() as isize;
+        if n == 0 || self.mode != Mode::Grid {
+            return;
+        }
+        let i = (self.selected as isize + delta).clamp(0, n - 1) as usize;
+        self.mark_range_to(i);
+        self.select(i, cx);
+        cx.notify();
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.mode == Mode::Grid {
+            self.marked = self.entries.iter().map(|e| e.path.clone()).collect();
+            cx.notify();
+        }
+    }
+
+    /// 网格里按 Esc：先取消多选，再清空搜索
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.marked.is_empty() {
+            self.marked.clear();
+            self.anchor = None;
+            cx.notify();
+        } else if !self.query.is_empty() {
+            self.search.update(cx, |s, cx| s.set_text("", cx));
+            self.set_query(String::new(), cx);
+        }
+    }
+
+    /// ⌘F：回到网格，焦点放到搜索框
+    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Grid {
+            self.set_mode(Mode::Grid, cx);
+        }
+        window.focus(&self.search.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// 调试用：带参数的动作（search:海边、click:3、cmd-click:5、shift-click:8）
+    pub fn debug_command(&mut self, cmd: &str, cx: &mut Context<Self>) -> bool {
+        let Some((name, arg)) = cmd.split_once(':') else { return false };
+        let click = |mods: Modifiers| (mods, arg.parse::<usize>().ok());
+        let (mods, i) = match name {
+            "search" => {
+                self.search.update(cx, |s, cx| s.set_text(arg, cx));
+                self.set_query(arg.to_string(), cx);
+                return true;
+            }
+            "click" => click(Modifiers::default()),
+            "cmd-click" => click(Modifiers { platform: true, ..Default::default() }),
+            "shift-click" => click(Modifiers { shift: true, ..Default::default() }),
+            _ => return false,
+        };
+        match i {
+            Some(i) => self.click_tile(i, mods, 1, cx),
+            None => return false,
+        }
+        true
     }
 
     fn reset_view(&mut self) {
@@ -1211,22 +1536,42 @@ impl Viewer {
                 let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
                 let images = self.entries.iter().filter(|e| e.kind == Kind::Image).count();
                 let videos = self.entries.len() - images;
-                let mut count = format!("{images} 张图片");
-                if videos > 0 {
-                    count.push_str(&format!(" · {videos} 个视频"));
+                let mut count = match (images, videos) {
+                    (i, 0) => format!("{i} 张图片"),
+                    (0, v) => format!("{v} 个视频"),
+                    (i, v) => format!("{i} 张图片 · {v} 个视频"),
+                };
+                if self.entries.len() != self.all.len() {
+                    count.push_str(&format!("（共 {}）", self.all.len()));
                 }
+                let marked = self.marked.len();
                 bar = bar
-                    .child(div().text_color(theme::text()).whitespace_nowrap().child(name))
-                    .child(div().text_xs().text_color(theme::faint()).whitespace_nowrap().child(count))
+                    .child(div().flex_shrink().min_w(px(40.)).overflow_hidden().text_ellipsis().text_color(theme::text()).whitespace_nowrap().child(name))
+                    .child(div().flex_shrink().min_w(px(0.)).overflow_hidden().text_ellipsis().text_xs().text_color(theme::faint()).whitespace_nowrap().child(count))
+                    .when(marked > 0, |b| {
+                        b.child(div().flex_shrink_0().text_xs().text_color(theme::accent()).whitespace_nowrap().child(format!("已选 {marked} 项")))
+                            .child(button("unmark".into(), "取消", false).on_click(cx.listener(|v, _, _, cx| v.clear_selection(cx))))
+                    })
                     .child(div().flex_1());
-                for key in SortKey::ALL {
-                    let active = self.sort == key;
+                for show in Show::ALL {
                     bar = bar.child(
-                        button(SharedString::from(format!("sort-{}", key.label())), key.label(), active)
-                            .on_click(cx.listener(move |v, _, _, cx| v.set_sort(key, cx))),
+                        button(SharedString::from(format!("show-{}", show.id())), show.label(), self.show == show)
+                            .on_click(cx.listener(move |v, _, _, cx| v.set_show(show, cx))),
                     );
                 }
-                bar.child(div().w(px(6.))).child(button("open".into(), "打开…", false).on_click(cx.listener(|v, _, _, cx| v.prompt_open(cx))))
+                bar = bar.child(div().flex_shrink_0().w(px(1.)).h(px(14.)).mx_1().bg(theme::border()));
+                for key in SortKey::ALL {
+                    let active = self.sort == key;
+                    // 当前排序方式带箭头：↑ 从小到大（A→Z、旧→新），↓ 从大到小；再点一次反过来
+                    let ascending = (key == SortKey::Name) != self.reverse;
+                    let label: SharedString = if active { format!("{} {}", key.label(), if ascending { "↑" } else { "↓" }).into() } else { key.label().into() };
+                    bar = bar.child(
+                        button(SharedString::from(format!("sort-{}", key.id())), label, active).on_click(cx.listener(move |v, _, _, cx| v.set_sort(key, cx))),
+                    );
+                }
+                bar.child(div().w(px(4.)))
+                    .child(self.search.clone())
+                    .child(button("open".into(), "打开…", false).on_click(cx.listener(|v, _, _, cx| v.prompt_open(cx))))
             }
             Mode::Single => {
                 let Some(e) = self.entries.get(self.selected) else { return bar };
@@ -1290,7 +1635,9 @@ impl Viewer {
 
     fn tile(&self, i: usize, cell: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let e = &self.entries[i];
-        let selected = i == self.selected;
+        let marked = self.marked.contains(&e.path);
+        // 多选时高亮选中的那些，否则高亮当前这一个
+        let selected = if self.marked.is_empty() { i == self.selected } else { marked };
         let video = e.kind == Kind::Video;
         let failed = matches!(self.thumbs.get(&e.path), Some(Thumb::Failed));
         let dur = match self.thumbs.get(&e.path) {
@@ -1357,7 +1704,7 @@ impl Viewer {
                     .relative()
                     .rounded_md()
                     .overflow_hidden()
-                    .bg(theme::card())
+                    .bg(if marked { theme::selected() } else { theme::card() })
                     .border_2()
                     .border_color(if selected { theme::accent() } else { gpui::transparent_black() })
                     .p(px(4.))
@@ -1365,7 +1712,25 @@ impl Viewer {
                     .items_center()
                     .justify_center()
                     .child(div().size_full().flex().items_center().justify_center().opacity(fade).child(pic))
-                    .children(overlay),
+                    .children(overlay)
+                    // 多选：右上角打勾
+                    .when(marked, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(6.))
+                                .right(px(6.))
+                                .size(px(18.))
+                                .rounded_full()
+                                .bg(theme::accent())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(gpui::white())
+                                .child("✓"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1379,12 +1744,9 @@ impl Viewer {
                     .text_color(if selected { theme::text() } else { theme::muted() })
                     .child(e.name.clone()),
             )
-            .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
-                v.select(i, cx);
-                if ev.click_count() >= 2 {
-                    v.set_mode(Mode::Single, cx);
-                }
-                cx.notify();
+            .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                window.focus(&v.focus);
+                v.click_tile(i, ev.modifiers(), ev.click_count(), cx);
             }))
     }
 
@@ -1472,9 +1834,21 @@ impl Viewer {
     }
 }
 
-fn button(id: SharedString, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+/// 并行读一批图片的拍摄时间（只读文件头）
+fn read_taken(todo: Vec<(PathBuf, std::time::SystemTime)>) -> Vec<(PathBuf, std::time::SystemTime, Option<i64>)> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let chunk = todo.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = todo.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|(p, m)| (p.clone(), *m, meta::shot_time(p))).collect::<Vec<_>>())).collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+    })
+}
+
+fn button(id: SharedString, label: impl Into<SharedString>, active: bool) -> gpui::Stateful<gpui::Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .flex_shrink_0()
         .px_2()
         .py(px(3.))
         .rounded_md()
@@ -1489,6 +1863,10 @@ fn button(id: SharedString, label: &'static str, active: bool) -> gpui::Stateful
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_start = Instant::now();
+        if std::mem::take(&mut self.want_focus) {
+            window.focus(&self.focus);
+        }
+        let searching = self.search.focus_handle(cx).is_focused(window);
         let vp = window.viewport_size();
         let panel_w = if self.show_info { px(INFO_W) } else { px(0.) };
         let stage = size((vp.width - panel_w).max(px(1.)), (vp.height - px(BAR_H)).max(px(1.)));
@@ -1524,7 +1902,8 @@ impl Render for Viewer {
         let body = if self.dir.is_none() || (self.entries.is_empty() && self.error.is_some()) {
             self.empty(cx).into_any_element()
         } else if self.entries.is_empty() {
-            div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child("这个文件夹里没有图片或视频").into_any_element()
+            let text = if self.all.is_empty() { "这个文件夹里没有图片或视频" } else { "没有符合条件的文件（Esc 清空搜索）" };
+            div().flex_1().flex().items_center().justify_center().text_sm().text_color(theme::faint()).child(text).into_any_element()
         } else {
             match self.mode {
                 Mode::Grid => div().flex_1().flex().flex_col().opacity(k).child(self.grid(cx)).into_any_element(),
@@ -1564,7 +1943,9 @@ impl Render for Viewer {
             .text_color(theme::text())
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
+            // 在搜索框里打字时，网格的单键快捷键（I、F、空格、方向键…）不能生效
             .key_context(match self.mode {
+                _ if searching => "Searching",
                 Mode::Grid => "Grid",
                 Mode::Single if self.current_is_video() => "Video",
                 Mode::Single => "Single",
@@ -1583,8 +1964,21 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ToggleInfo, _, cx| v.toggle_info(cx)))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
             .on_action(cx.listener(|v, _: &SortName, _, cx| v.set_sort(SortKey::Name, cx)))
+            .on_action(cx.listener(|v, _: &SortTaken, _, cx| v.set_sort(SortKey::Taken, cx)))
             .on_action(cx.listener(|v, _: &SortModified, _, cx| v.set_sort(SortKey::Modified, cx)))
             .on_action(cx.listener(|v, _: &SortSize, _, cx| v.set_sort(SortKey::Size, cx)))
+            .on_action(cx.listener(|v, _: &ReverseSort, _, cx| v.reverse_sort(cx)))
+            .on_action(cx.listener(|v, _: &ShowAll, _, cx| v.set_show(Show::All, cx)))
+            .on_action(cx.listener(|v, _: &ShowImages, _, cx| v.set_show(Show::Images, cx)))
+            .on_action(cx.listener(|v, _: &ShowVideos, _, cx| v.set_show(Show::Videos, cx)))
+            .on_action(cx.listener(|v, _: &Find, w, cx| v.find(w, cx)))
+            .on_action(cx.listener(|v, _: &SelectAll, _, cx| v.select_all(cx)))
+            .on_action(cx.listener(|v, _: &ClearSelection, _, cx| v.clear_selection(cx)))
+            .on_action(cx.listener(|v, _: &ExtendPrev, _, cx| v.extend(-1, cx)))
+            .on_action(cx.listener(|v, _: &ExtendNext, _, cx| v.extend(1, cx)))
+            .on_action(cx.listener(|v, _: &ExtendUp, _, cx| v.extend(-(v.cols as isize), cx)))
+            .on_action(cx.listener(|v, _: &ExtendDown, _, cx| v.extend(v.cols as isize, cx)))
+            .on_action(cx.listener(|v, _: &CopyFiles, _, cx| v.copy_selected(cx)))
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_up))

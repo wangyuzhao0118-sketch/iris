@@ -271,6 +271,32 @@ fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
     Some((s[starts[0]..starts[1]].parse().ok()?, s[starts[1]..end].parse().ok()?))
 }
 
+/// 图片的拍摄时间（EXIF 原始时间，按本机时区换成秒数），排序用；只读文件头，很快
+pub fn shot_time(path: &Path) -> Option<i64> {
+    let (_, p, _) = imageio::properties(path).ok()?;
+    let get = |a: &str, b: &str| p.get(a).and_then(|m| m.get(b)).and_then(Prop::text);
+    let s = get("{Exif}", "DateTimeOriginal").or_else(|| get("{Exif}", "DateTimeDigitized")).or_else(|| get("{TIFF}", "DateTime"))?;
+    parse_exif_date(&s)
+}
+
+/// `2024:05:01 10:20:30` → 本地时间的秒数
+fn parse_exif_date(s: &str) -> Option<i64> {
+    let n: Vec<i32> = s.trim().split([':', ' ', '-', 'T']).filter(|x| !x.is_empty()).take(6).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    if n.len() < 6 || n[0] < 1900 || !(1..=12).contains(&n[1]) || !(1..=31).contains(&n[2]) {
+        return None;
+    }
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = n[0] - 1900;
+    tm.tm_mon = n[1] - 1;
+    tm.tm_mday = n[2];
+    tm.tm_hour = n[3];
+    tm.tm_min = n[4];
+    tm.tm_sec = n[5];
+    tm.tm_isdst = -1;
+    let t = unsafe { libc::mktime(&mut tm) };
+    (t != -1).then_some(t as i64)
+}
+
 /// EXIF 时间 `2024:05:01 10:20:30` → `2024-05-01 10:20:30`
 fn fmt_exif_date(s: &str) -> String {
     match s.split_once(' ') {
@@ -325,6 +351,18 @@ fn group_digits(n: u64) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn exif_dates() {
+        let a = parse_exif_date("2024:05:01 10:20:30").unwrap();
+        let b = parse_exif_date("2024:05:01 10:20:31").unwrap();
+        assert_eq!(b - a, 1);
+        assert_eq!(parse_exif_date("2024:05:02 10:20:30").unwrap() - a, 86400);
+        assert!(fmt_local(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(a as u64)).starts_with("2024-05-01 10:20:30"));
+        assert_eq!(parse_exif_date("0000:00:00 00:00:00"), None);
+        assert_eq!(parse_exif_date("    :  :     :  :  "), None);
+        assert_eq!(parse_exif_date("垃圾"), None);
+    }
 
     fn map(pairs: Vec<(&str, Prop)>) -> Prop {
         Prop::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<BTreeMap<_, _>>())

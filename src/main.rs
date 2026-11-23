@@ -9,8 +9,10 @@ mod library;
 mod macos;
 mod meta;
 mod player;
+mod prefs;
 mod thumbcache;
 mod resume;
+mod search;
 mod superres;
 mod theme;
 mod viewer;
@@ -117,7 +119,19 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
         "zoom-fit" => Box::new(ZoomFit),
         "zoom-actual" => Box::new(ZoomActual),
         "sort-name" => Box::new(SortName),
+        "sort-taken" => Box::new(SortTaken),
         "sort-modified" => Box::new(SortModified),
+        "reverse" => Box::new(ReverseSort),
+        "show-all" => Box::new(ShowAll),
+        "show-images" => Box::new(ShowImages),
+        "show-videos" => Box::new(ShowVideos),
+        "select-all" => Box::new(SelectAll),
+        "clear" => Box::new(ClearSelection),
+        "extend-prev" => Box::new(ExtendPrev),
+        "extend-next" => Box::new(ExtendNext),
+        "extend-up" => Box::new(ExtendUp),
+        "extend-down" => Box::new(ExtendDown),
+        "reveal" => Box::new(Reveal),
         "sort-size" => Box::new(SortSize),
         "play-pause" => Box::new(PlayPause),
         "seek-back" => Box::new(SeekBack),
@@ -180,8 +194,11 @@ fn main() {
             KeyBinding::new("cmd-o", Open, None),
             KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
             KeyBinding::new("cmd-1", SortName, None),
-            KeyBinding::new("cmd-2", SortModified, None),
-            KeyBinding::new("cmd-3", SortSize, None),
+            KeyBinding::new("cmd-2", SortTaken, None),
+            KeyBinding::new("cmd-3", SortModified, None),
+            KeyBinding::new("cmd-4", SortSize, None),
+            KeyBinding::new("cmd-f", Find, None),
+            KeyBinding::new("cmd-c", CopyFiles, None),
             KeyBinding::new("cmd-backspace", Trash, None),
             KeyBinding::new("cmd-z", UndoTrash, None),
             KeyBinding::new("cmd-r", Reveal, None),
@@ -196,6 +213,13 @@ fn main() {
             KeyBinding::new("space", Enter, Some("Grid")),
             KeyBinding::new("f", ToggleFullscreen, Some("Grid")),
             KeyBinding::new("i", ToggleInfo, Some("Grid")),
+            KeyBinding::new("/", Find, Some("Grid")),
+            KeyBinding::new("cmd-a", SelectAll, Some("Grid")),
+            KeyBinding::new("escape", ClearSelection, Some("Grid")),
+            KeyBinding::new("shift-left", ExtendPrev, Some("Grid")),
+            KeyBinding::new("shift-right", ExtendNext, Some("Grid")),
+            KeyBinding::new("shift-up", ExtendUp, Some("Grid")),
+            KeyBinding::new("shift-down", ExtendDown, Some("Grid")),
             KeyBinding::new("i", ToggleInfo, Some("Single")),
             KeyBinding::new("i", ToggleInfo, Some("Video")),
             // 单张
@@ -236,6 +260,7 @@ fn main() {
             KeyBinding::new("[", SpeedDown, Some("Video")),
             KeyBinding::new("f", ToggleFullscreen, Some("Video")),
         ]);
+        cx.bind_keys(search::bindings());
         cx.on_action(|_: &Quit, cx| cx.quit());
         // 只有一个窗口，关掉就退出（退出时播放器会记下播放位置）
         cx.on_window_closed(|cx| cx.quit()).detach();
@@ -246,17 +271,33 @@ fn main() {
                 items: vec![
                     MenuItem::action("打开…", Open),
                     MenuItem::action("在 Finder 中显示", Reveal),
+                    MenuItem::action("拷贝文件", CopyFiles),
                     MenuItem::separator(),
                     MenuItem::action("移到废纸篓", Trash),
                     MenuItem::action("撤销移到废纸篓", UndoTrash),
                 ],
             },
             Menu {
+                name: "编辑".into(),
+                items: vec![
+                    MenuItem::action("全选", SelectAll),
+                    MenuItem::action("取消选择", ClearSelection),
+                    MenuItem::separator(),
+                    MenuItem::action("搜索文件名", Find),
+                ],
+            },
+            Menu {
                 name: "显示".into(),
                 items: vec![
                     MenuItem::action("按名称排序", SortName),
+                    MenuItem::action("按拍摄时间排序", SortTaken),
                     MenuItem::action("按修改时间排序", SortModified),
                     MenuItem::action("按大小排序", SortSize),
+                    MenuItem::action("反向排序", ReverseSort),
+                    MenuItem::separator(),
+                    MenuItem::action("显示全部", ShowAll),
+                    MenuItem::action("只看图片", ShowImages),
+                    MenuItem::action("只看视频", ShowVideos),
                     MenuItem::separator(),
                     MenuItem::action("放大", ZoomIn),
                     MenuItem::action("缩小", ZoomOut),
@@ -316,11 +357,19 @@ fn main() {
             cx.spawn(async move |cx| {
                 for name in list.split(',') {
                     cx.background_executor().timer(std::time::Duration::from_millis(debug_interval)).await;
-                    let Some(action) = debug_action(name.trim()) else {
-                        eprintln!("未知动作：{name}");
-                        continue;
-                    };
-                    window.update(cx, |_, window, cx| window.dispatch_action(action, cx)).ok();
+                    match debug_action(name.trim()) {
+                        Some(action) => {
+                            window.update(cx, |_, window, cx| window.dispatch_action(action, cx)).ok();
+                        }
+                        None => {
+                            let cmd = name.trim().to_string();
+                            let ok = window.update(cx, |v, _, cx| v.debug_command(&cmd, cx)).unwrap_or(false);
+                            if !ok {
+                                eprintln!("未知动作：{name}");
+                                continue;
+                            }
+                        }
+                    }
                     // 等动作处理完再打印状态
                     cx.background_executor().timer(std::time::Duration::from_millis(300.min(debug_interval / 2))).await;
                     let state = window.update(cx, |v, _, cx| v.debug_state(cx)).unwrap_or_default();

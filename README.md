@@ -4,6 +4,12 @@
 
 视频会记住播放位置（存在 `~/Library/Application Support/Lumen/positions.txt`），下次打开从那里继续。暂不支持 mkv / webm / avi 等 macOS 自带解码器不认的格式。
 
+## 排序、筛选和多选
+
+网格顶栏可以按名称、拍摄时间、修改时间、大小排序，再点一次当前的方式就反过来（箭头 ↑ 表示从小到大 / 从旧到新，↓ 相反）。拍摄时间读图片的 EXIF（只读文件头，几千张也就一两秒，在后台读完再重新排）；没有 EXIF 的图片和视频用文件的创建时间和修改时间里早的那个。旁边的「全部 / 图片 / 视频」只看某一类，右边的搜索框按文件名筛选（不分大小写，空格隔开的几个词都要包含），支持中文输入法。排序方式和类型筛选会记在 `~/Library/Application Support/Lumen/prefs.txt`，下次打开还是一样；搜索词换文件夹时清空。
+
+网格里 ⌘ + 点击加选或取消，⇧ + 点击或 ⇧ + 方向键选一段，⌘A 全选，Esc 取消。选了多个之后，⌘⌫ 一起移到废纸篓（⌘Z 一起放回）、⌘R 在 Finder 里一起选中、⌘C 把文件放到剪贴板，可以直接粘贴到 Finder 或聊天窗口。
+
 缩略图缓存在 `~/Library/Caches/Lumen/thumbs`，文件改动后自动失效，总量超过 512 MB 时启动后会删掉最久没用的。
 
 ## 超分（MetalFX）
@@ -51,6 +57,10 @@ cargo run --release -- ~/Pictures
 | 位置 | 按键 | 作用 |
 |---|---|---|
 | 网格 | 方向键 | 移动选中 |
+| 网格 | ⌘ + 点击 / ⇧ + 点击 | 加选或取消 / 选一段 |
+| 网格 | ⇧ + 方向键 | 扩展选择 |
+| 网格 | ⌘A / Esc | 全选 / 取消选择（没有多选时清空搜索） |
+| 网格 | ⌘F 或 / | 搜索文件名（回车或 ↓ 回到网格，Esc 清空） |
 | 网格 | 回车 / 双击 | 打开 |
 | 网格 | Home / End | 第一个 / 最后一个 |
 | 单张 | ← → / 空格 | 上一张 / 下一张 |
@@ -69,9 +79,11 @@ cargo run --release -- ~/Pictures
 | 视频 | S | 开关 MetalFX 超分 |
 | 视频 | Esc | 回到网格 |
 | 任意 | I | 显示 / 隐藏信息面板 |
-| 任意 | ⌘⌫ | 移到废纸篓 |
+| 任意 | ⌘⌫ | 移到废纸篓（网格里多选时一起） |
 | 任意 | ⌘Z | 撤销移到废纸篓（放回原处） |
 | 任意 | ⌘R | 在 Finder 中显示 |
+| 任意 | ⌘C | 拷贝文件，可粘贴到 Finder 或聊天窗口 |
+| 任意 | ⌘1 / ⌘2 / ⌘3 / ⌘4 | 按名称 / 拍摄时间 / 修改时间 / 大小排序（再按一次反过来） |
 | 任意 | ⌘O | 打开文件或文件夹 |
 | 任意 | F / ⌃⌘F | 全屏 |
 
@@ -88,6 +100,8 @@ cargo run --release -- --selftest-superres a.mp4 2560 1440 /tmp/sr
 cargo run --release -- --selftest-superres-image a.jpg 3 /tmp/isr
 # 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
+# 排序、筛选、多选：search:词 设置搜索，click: / cmd-click: / shift-click: 加格子序号模拟点击
+cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images,search:海边,clear,click:0,shift-click:3,cmd-click:1
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
 LUMEN_SLOW_ANIM=8 LUMEN_CACHE_DIR=/tmp/lumen-cache cargo run --release -- ~/Pictures
 # 打印启动、扫描和每次翻图的耗时；--debug-interval 调小动作间隔，模拟按住方向键
@@ -112,3 +126,4 @@ LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-act
 - [x] M4：信息面板（EXIF / 视频编码）、移到废纸篓和撤销、在 Finder 中显示、监听文件夹自动刷新、启动和翻图计时
 - [x] M5：视频 MetalFX 超分（按显示尺寸自动放大，S 键开关，改窗口大小时自动跟上）
 - [x] M6：图片 MetalFX 超分（放大查看时只处理看得见的区域，停下后自动变清晰）
+- [x] M7：按拍摄时间排序、升降序切换、只看图片 / 视频、文件名搜索（支持输入法）、网格多选、批量移到废纸篓 / 撤销 / 拷贝 / 在 Finder 中显示

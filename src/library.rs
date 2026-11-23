@@ -16,12 +16,33 @@ pub struct Entry {
     pub kind: Kind,
     pub size: u64,
     pub mtime: SystemTime,
+    /// 文件创建时间（拿不到时等于修改时间）
+    pub created: SystemTime,
+    /// 拍摄时间（EXIF，本地时间换算成的秒数）；没读过或没有就是 None
+    pub taken: Option<i64>,
+}
+
+impl Entry {
+    /// 按拍摄时间排序用的时间（秒）：有 EXIF 就用它，否则取创建和修改时间里早的那个
+    /// （拷贝过来的文件创建时间是拷贝那天，修改时间一般还是原来的）
+    pub fn shot_secs(&self) -> i64 {
+        self.taken.unwrap_or_else(|| secs(self.created.min(self.mtime)))
+    }
+}
+
+fn secs(t: SystemTime) -> i64 {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortKey {
     /// 名称（自然排序：img2 排在 img10 前面）
     Name,
+    /// 拍摄时间，新的在前
+    Taken,
     /// 修改时间，新的在前
     Modified,
     /// 大小，大的在前
@@ -29,15 +50,76 @@ pub enum SortKey {
 }
 
 impl SortKey {
-    pub const ALL: [SortKey; 3] = [SortKey::Name, SortKey::Modified, SortKey::Size];
+    pub const ALL: [SortKey; 4] = [SortKey::Name, SortKey::Taken, SortKey::Modified, SortKey::Size];
 
     pub fn label(self) -> &'static str {
         match self {
             SortKey::Name => "名称",
+            SortKey::Taken => "拍摄时间",
             SortKey::Modified => "修改时间",
             SortKey::Size => "大小",
         }
     }
+
+    /// 存到设置文件里的名字
+    pub fn id(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Taken => "taken",
+            SortKey::Modified => "modified",
+            SortKey::Size => "size",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<SortKey> {
+        SortKey::ALL.into_iter().find(|k| k.id() == s)
+    }
+}
+
+/// 网格里显示哪些文件
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Show {
+    All,
+    Images,
+    Videos,
+}
+
+impl Show {
+    pub const ALL: [Show; 3] = [Show::All, Show::Images, Show::Videos];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Show::All => "全部",
+            Show::Images => "图片",
+            Show::Videos => "视频",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Show::All => "all",
+            Show::Images => "images",
+            Show::Videos => "videos",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Show> {
+        Show::ALL.into_iter().find(|k| k.id() == s)
+    }
+}
+
+/// 是否显示这个文件：类型符合，并且文件名包含搜索词里的每一个词（不分大小写）
+pub fn matches(e: &Entry, show: Show, query: &str) -> bool {
+    let kind_ok = match show {
+        Show::All => true,
+        Show::Images => e.kind == Kind::Image,
+        Show::Videos => e.kind == Kind::Video,
+    };
+    if !kind_ok {
+        return false;
+    }
+    let name = e.name.to_lowercase();
+    query.split_whitespace().all(|w| name.contains(&w.to_lowercase()))
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -73,17 +155,25 @@ pub fn scan(dir: &Path) -> std::io::Result<Vec<Entry>> {
         if !meta.is_file() {
             continue;
         }
-        out.push(Entry { path: e.path(), name, kind, size: meta.len(), mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) });
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let created = meta.created().unwrap_or(mtime);
+        out.push(Entry { path: e.path(), name, kind, size: meta.len(), mtime, created, taken: None });
     }
     Ok(out)
 }
 
-pub fn sort(entries: &mut [Entry], key: SortKey) {
-    match key {
-        SortKey::Name => entries.sort_by(|a, b| natural_cmp(&a.name, &b.name)),
-        SortKey::Modified => entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| natural_cmp(&a.name, &b.name))),
-        SortKey::Size => entries.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| natural_cmp(&a.name, &b.name))),
-    }
+/// 排序；`reverse` 把默认方向反过来（名称默认从 A 到 Z，其余默认新的、大的在前）
+pub fn sort(entries: &mut [Entry], key: SortKey, reverse: bool) {
+    let by_name = |a: &Entry, b: &Entry| natural_cmp(&a.name, &b.name);
+    entries.sort_by(|a, b| {
+        let o = match key {
+            SortKey::Name => by_name(a, b),
+            SortKey::Taken => b.shot_secs().cmp(&a.shot_secs()).then_with(|| by_name(a, b)),
+            SortKey::Modified => b.mtime.cmp(&a.mtime).then_with(|| by_name(a, b)),
+            SortKey::Size => b.size.cmp(&a.size).then_with(|| by_name(a, b)),
+        };
+        if reverse { o.reverse() } else { o }
+    });
 }
 
 /// 自然排序：数字按数值比较，字母不分大小写
@@ -199,6 +289,22 @@ mod tests {
     }
 
     #[test]
+    fn filter() {
+        let t = SystemTime::UNIX_EPOCH;
+        let mk = |name: &str, kind| Entry { path: PathBuf::from(name), name: name.into(), kind, size: 0, mtime: t, created: t, taken: None };
+        let a = mk("IMG_2024 海边.JPG", Kind::Image);
+        let v = mk("clip 海边.mov", Kind::Video);
+        assert!(matches(&a, Show::All, ""));
+        assert!(matches(&a, Show::Images, "img"));
+        assert!(!matches(&v, Show::Images, ""));
+        assert!(matches(&v, Show::Videos, "海边"));
+        assert!(matches(&a, Show::All, "  海边  2024 "));
+        assert!(!matches(&a, Show::All, "海边 2025"));
+        assert_eq!(SortKey::from_id("taken"), Some(SortKey::Taken));
+        assert_eq!(Show::from_id("videos"), Some(Show::Videos));
+    }
+
+    #[test]
     fn kinds() {
         assert_eq!(kind_of("a.JPG"), Some(Kind::Image));
         assert_eq!(kind_of("a.HEIC"), Some(Kind::Image));
@@ -217,10 +323,18 @@ mod tests {
         std::fs::write(dir.join("v.mp4"), b"x").unwrap();
         std::fs::write(dir.join("note.txt"), b"x").unwrap();
         let mut e = scan(&dir).unwrap();
-        sort(&mut e, SortKey::Name);
+        sort(&mut e, SortKey::Name, false);
         let names: Vec<_> = e.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["b9.png", "b10.png", "v.mp4"]);
-        sort(&mut e, SortKey::Size);
+        sort(&mut e, SortKey::Name, true);
+        assert_eq!(e[0].name, "v.mp4");
+        sort(&mut e, SortKey::Size, false);
+        assert_eq!(e[0].name, "b9.png");
+        // 拍摄时间：有 EXIF 的按 EXIF，没有的按文件时间
+        e[0].taken = Some(0);
+        sort(&mut e, SortKey::Taken, false);
+        assert_eq!(e[2].name, "b9.png");
+        sort(&mut e, SortKey::Taken, true);
         assert_eq!(e[0].name, "b9.png");
         let (d, f) = resolve(&dir.join("b9.png")).unwrap();
         assert_eq!(d, std::fs::canonicalize(&dir).unwrap());
