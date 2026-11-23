@@ -4,6 +4,10 @@
 
 视频会记住播放位置（存在 `~/Library/Application Support/Lumen/positions.txt`），下次打开从那里继续。暂不支持 mkv / webm / avi 等 macOS 自带解码器不认的格式。
 
+## 文件夹树
+
+网格左边是文件夹树，根是打开的那个文件夹。点名字在网格里打开，点三角（或双击）展开 / 收起；子文件夹第一次展开时才读，每次展开顺带刷新，当前文件夹里新建、删除子文件夹会自动更新。「上一级」把树的根往上挪一层，⌘↑ 直接打开上一级文件夹（超出树的范围时树的根跟着上移）。打开的文件夹会自动展开它上面的每一层并滚到它那一行。照片图库、App 这类软件包和隐藏文件夹不显示，符号链接不跟进去。按 L 收起 / 展开，会记住；窗口窄于 760 时自动收起。
+
 ## 排序、筛选和多选
 
 网格顶栏可以按名称、拍摄时间、修改时间、大小排序，再点一次当前的方式就反过来（箭头 ↑ 表示从小到大 / 从旧到新，↓ 相反）。拍摄时间读图片的 EXIF（只读文件头，几千张也就一两秒，在后台读完再重新排）；没有 EXIF 的图片和视频用文件的创建时间和修改时间里早的那个。旁边的「全部 / 图片 / 视频」只看某一类，右边的搜索框按文件名筛选（不分大小写，空格隔开的几个词都要包含），支持中文输入法。排序方式和类型筛选会记在 `~/Library/Application Support/Lumen/prefs.txt`，下次打开还是一样；搜索词换文件夹时清空。
@@ -68,6 +72,8 @@ cargo run --release -- ~/Pictures
 | 网格 | ⌘A / Esc | 全选 / 取消选择（没有多选时清空搜索） |
 | 网格 | ⌘F 或 / | 搜索文件名（回车或 ↓ 回到网格，Esc 清空） |
 | 网格 | 回车 / 双击 | 打开 |
+| 网格 | L | 显示 / 收起文件夹树 |
+| 任意 | ⌘↑ | 打开上一级文件夹 |
 | 网格 | Home / End | 第一个 / 最后一个 |
 | 单张 | ← → / 空格 | 上一张 / 下一张 |
 | 单张 | Esc | 回到网格 |
@@ -108,6 +114,8 @@ cargo run --release -- --selftest-superres a.mp4 2560 1440 /tmp/sr
 cargo run --release -- --selftest-superres-image a.jpg 3 /tmp/isr
 # 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
 cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
+# 文件夹树：tree-open:行号 打开、tree-toggle:行号 展开 / 收起，parent 上一级
+cargo run --release -- ~/Pictures --debug-actions parent,tree-toggle:1,tree-open:2
 # 排序、筛选、多选：search:词 设置搜索，click: / cmd-click: / shift-click: 加格子序号模拟点击
 cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images,search:海边,clear,click:0,shift-click:3,cmd-click:1
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
@@ -136,3 +144,4 @@ LUMEN_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-act
 - [x] M6：图片 MetalFX 超分（放大查看时只处理看得见的区域，停下后自动变清晰）
 - [x] M7：按拍摄时间排序、升降序切换、只看图片 / 视频、文件名搜索（支持输入法）、网格多选、批量移到废纸篓 / 撤销 / 拷贝 / 在 Finder 中显示
 - [x] M8：看视频时左侧视频列表、只在视频之间切换、切换时先显示缩略图；全屏按钮、双击全屏、沉浸式全屏（控制栏自动隐藏、左边缘滑出列表）
+- [x] M9：网格左侧文件夹树（懒加载、自动展开到当前文件夹、监听子文件夹变化）、⌘↑ 上一级

@@ -35,7 +35,7 @@ actions!(
     [
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
         SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
-        ExtendNext, ExtendUp, ExtendDown, CopyFiles, ToggleSidebar, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
+        ExtendNext, ExtendUp, ExtendDown, CopyFiles, ToggleSidebar, OpenParent, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
         Reveal, ToggleInfo, ToggleSuperRes
     ]
 );
@@ -82,6 +82,27 @@ const INFO_W: f32 = 300.;
 const SIDE_W: f32 = 260.;
 const SIDE_ROW_H: f32 = 62.;
 const SIDE_MIN_WINDOW: f32 = 760.;
+/// 文件夹树：宽度、每行高度、每层缩进
+const TREE_W: f32 = 240.;
+const TREE_ROW_H: f32 = 26.;
+const TREE_INDENT: f32 = 14.;
+
+/// 文件夹树里显示的一行
+#[derive(Clone)]
+struct TreeRow {
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    has_sub: bool,
+}
+
+/// 文件夹树的一个节点；子文件夹在第一次展开时才读
+#[derive(Default)]
+struct TreeNode {
+    /// None 表示还没读过
+    children: Option<Vec<library::SubDir>>,
+    expanded: bool,
+}
 /// 图片超分：缩放 / 平移停下这么久之后再算
 const SHARP_DELAY_MS: u64 = 150;
 
@@ -160,6 +181,12 @@ pub struct Viewer {
     /// 上一帧的状态：是否全屏、侧栏怎么显示（调试用）
     fullscreen: bool,
     narrow: bool,
+    /// 网格左边的文件夹树：是否显示、根、每个读过的文件夹、滚动位置、下一帧要不要滚到当前文件夹
+    show_tree: bool,
+    tree_root: Option<PathBuf>,
+    tree: HashMap<PathBuf, TreeNode>,
+    tree_scroll: UniformListScrollHandle,
+    tree_reveal: bool,
     side_state: &'static str,
     error: Option<String>,
     mode: Mode,
@@ -262,6 +289,11 @@ impl Viewer {
             peek_pinned: false,
             fullscreen: false,
             narrow: false,
+            show_tree: p.tree,
+            tree_root: None,
+            tree: HashMap::new(),
+            tree_scroll: UniformListScrollHandle::new(),
+            tree_reveal: false,
             side_state: "无",
             error: None,
             mode: Mode::Grid,
@@ -316,8 +348,18 @@ impl Viewer {
             marked.push("…");
         }
         let order: Vec<&str> = self.entries.iter().take(8).map(|e| e.name.as_str()).collect();
+        let tree: Vec<String> = self
+            .tree_rows()
+            .iter()
+            .take(12)
+            .map(|r| {
+                let mark = if Some(&r.path) == self.dir.as_ref() { "*" } else { "" };
+                let open = if self.tree.get(&r.path).is_some_and(|n| n.expanded) { "▾" } else if r.has_sub { "▸" } else { "" };
+                format!("{}{open}{mark}{}", "  ".repeat(r.depth), r.name)
+            })
+            .collect();
         format!(
-            "mode={:?} 全屏={} 侧栏={} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            "mode={:?} 全屏={} 侧栏={} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
             self.mode,
             self.fullscreen,
             self.side_state,
@@ -361,6 +403,104 @@ impl Viewer {
         });
     }
 
+    // ------------------------------------------------------------------ 文件夹树
+
+    /// 后台读一个文件夹的子文件夹（展开、刷新时）；读完更新树
+    fn load_tree(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.tree.entry(dir.clone()).or_default();
+        cx.spawn(async move |this, cx| {
+            let d = dir.clone();
+            let res = cx.background_executor().spawn(async move { library::subdirs(&d) }).await;
+            this.update(cx, |v, cx| {
+                let node = v.tree.entry(dir).or_default();
+                node.children = Some(res.unwrap_or_default());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 展开从根到当前文件夹的每一层，并滚到当前文件夹
+    fn reveal_in_tree(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), Some(dir)) = (self.tree_root.clone(), self.dir.clone()) else { return };
+        let Ok(rel) = dir.strip_prefix(&root) else { return };
+        let mut chain = vec![root.clone()];
+        let mut p = root;
+        for c in rel.components() {
+            p = p.join(c);
+            chain.push(p.clone());
+        }
+        // 展开上面每一层；当前文件夹本身只读一下（知道有没有子文件夹），不自动展开，免得点来点去树越来越乱
+        let last = chain.len() - 1;
+        for (i, p) in chain.into_iter().enumerate() {
+            let node = self.tree.entry(p.clone()).or_default();
+            if i < last || last == 0 {
+                node.expanded = true;
+            }
+            if node.children.is_none() {
+                self.load_tree(p, cx);
+            }
+        }
+        self.tree_reveal = true;
+    }
+
+    /// 树里看得见的行
+    fn tree_rows(&self) -> Vec<TreeRow> {
+        fn walk(v: &Viewer, row: TreeRow, out: &mut Vec<TreeRow>) {
+            let (path, depth) = (row.path.clone(), row.depth);
+            out.push(row);
+            if let Some(TreeNode { expanded: true, children: Some(kids) }) = v.tree.get(&path) {
+                for k in kids {
+                    walk(v, TreeRow { path: k.path.clone(), name: k.name.clone(), depth: depth + 1, has_sub: k.has_sub }, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(r) = &self.tree_root {
+            let name = r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.display().to_string());
+            // 根读过了才知道有没有子文件夹；没读过先当作有
+            let has_sub = self.tree.get(r).and_then(|n| n.children.as_ref()).is_none_or(|k| !k.is_empty());
+            walk(self, TreeRow { path: r.clone(), name, depth: 0, has_sub }, &mut out);
+        }
+        out
+    }
+
+    /// 点三角：展开 / 收起（展开时重新读一遍，顺便刷新）
+    fn toggle_tree_node(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+        let node = self.tree.entry(p.clone()).or_default();
+        node.expanded = !node.expanded;
+        if node.expanded {
+            self.load_tree(p, cx);
+        }
+        cx.notify();
+    }
+
+    /// 点文件夹名：在网格里打开它
+    fn open_tree_dir(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+        if self.dir.as_ref() == Some(&p) {
+            return;
+        }
+        self.open_path(&p, cx);
+    }
+
+    /// 树的根往上一层（当前打开的文件夹不变）
+    fn tree_up(&mut self, cx: &mut Context<Self>) {
+        let Some(parent) = self.tree_root.as_ref().and_then(|r| r.parent()).map(Path::to_path_buf) else { return };
+        self.tree_root = Some(parent);
+        self.reveal_in_tree(cx);
+        cx.notify();
+    }
+
+    /// ⌘↑：打开上一级文件夹
+    fn open_parent(&mut self, cx: &mut Context<Self>) {
+        let Some(parent) = self.dir.as_ref().and_then(|d| d.parent()).map(Path::to_path_buf) else { return };
+        if self.mode != Mode::Grid {
+            self.set_mode(Mode::Grid, cx);
+        }
+        self.open_path(&parent, cx);
+    }
+
     /// 当前列表里第 `i` 个文件是第几个视频
     fn video_pos(&self, i: usize) -> Option<usize> {
         (self.entries.get(i)?.kind == Kind::Video).then(|| self.entries[..i].iter().filter(|e| e.kind == Kind::Video).count())
@@ -375,6 +515,18 @@ impl Viewer {
 
     /// L：开关视频侧栏；全屏时是临时滑出 / 收回
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.mode == Mode::Grid {
+            self.show_tree = !self.show_tree;
+            self.save_prefs();
+            if self.show_tree {
+                self.tree_reveal = true;
+                if self.narrow {
+                    self.show_notice("窗口太窄，文件夹树已自动收起，把窗口拉宽一些就会出现", cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.fullscreen {
             self.peek = !self.peek;
             self.peek_pinned = self.peek;
@@ -402,6 +554,11 @@ impl Viewer {
         self.generation += 1;
         let generation = self.generation;
         self.dir = Some(dir.clone());
+        // 打开的文件夹不在当前树里就以它为根；在树里就展开到它
+        if self.tree_root.as_ref().is_none_or(|r| !dir.starts_with(r)) {
+            self.tree_root = Some(dir.clone());
+        }
+        self.reveal_in_tree(cx);
         self.all.clear();
         self.entries.clear();
         self.marked.clear();
@@ -522,7 +679,7 @@ impl Viewer {
     }
 
     fn save_prefs(&self) {
-        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show, sidebar: self.show_sidebar });
+        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show, sidebar: self.show_sidebar, tree: self.show_tree });
     }
 
     /// 排序方式或筛选条件变了：用现有的文件重新排一遍
@@ -591,6 +748,12 @@ impl Viewer {
             this.update(cx, |v, cx| {
                 if v.generation != generation {
                     return;
+                }
+                // 子文件夹可能也变了（新建、改名、删除）
+                if let Some(d) = v.dir.clone() {
+                    if v.tree.get(&d).is_some_and(|n| n.children.is_some()) {
+                        v.load_tree(d, cx);
+                    }
                 }
                 match res {
                     Ok(entries) => v.apply_entries(entries, prefer, cx),
@@ -1206,6 +1369,14 @@ impl Viewer {
     pub fn debug_command(&mut self, cmd: &str, cx: &mut Context<Self>) -> bool {
         let Some((name, arg)) = cmd.split_once(':') else { return false };
         let click = |mods: Modifiers| (mods, arg.parse::<usize>().ok());
+        if let Some(row) = name.strip_prefix("tree-").and_then(|op| Some((op, self.tree_rows().get(arg.parse::<usize>().ok()?)?.path.clone()))) {
+            match row {
+                ("open", p) => self.open_tree_dir(p, cx),
+                ("toggle", p) => self.toggle_tree_node(p, cx),
+                _ => return false,
+            }
+            return true;
+        }
         let (mods, i) = match name {
             "search" => {
                 self.search.update(cx, |s, cx| s.set_text(arg, cx));
@@ -1900,6 +2071,131 @@ impl Viewer {
         }
     }
 
+    /// 网格左边的文件夹树：点三角展开 / 收起，点名字打开
+    fn tree_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.tree_rows();
+        // 打开文件夹后，等它那一行出现了再滚过去
+        if self.tree_reveal {
+            if let Some(i) = rows.iter().position(|r| Some(&r.path) == self.dir.as_ref()) {
+                self.tree_scroll.scroll_to_item(i, ScrollStrategy::Center);
+                self.tree_reveal = false;
+            }
+        }
+        let can_up = self.tree_root.as_ref().is_some_and(|r| r.parent().is_some());
+        let header = div()
+            .h(px(32.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .px_3()
+            .gap_2()
+            .text_xs()
+            .border_b_1()
+            .border_color(theme::border())
+            .child(div().text_color(theme::text()).child("文件夹"))
+            .child(div().flex_1())
+            .when(can_up, |d| {
+                d.child(
+                    div()
+                        .id("tree-up")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(theme::faint())
+                        .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                        .child("上一级")
+                        .on_click(cx.listener(|v, _, _, cx| v.tree_up(cx))),
+                )
+            })
+            .child(
+                div()
+                    .id("tree-close")
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(theme::faint())
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                    .child("收起 L")
+                    .on_click(cx.listener(|v, _, _, cx| v.toggle_sidebar(cx))),
+            );
+        let count = rows.len();
+        let list = uniform_list(
+            "tree",
+            count,
+            cx.processor(move |v, range: Range<usize>, _, cx| range.map(|i| v.tree_row(&rows[i], i, cx)).collect::<Vec<_>>()),
+        )
+        .track_scroll(self.tree_scroll.clone())
+        .flex_1()
+        .pb_2();
+        div()
+            .id("tree-side")
+            .w(px(TREE_W))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::bar())
+            .border_r_1()
+            .border_color(theme::border())
+            .child(header)
+            .child(list)
+    }
+
+    fn tree_row(&self, row: &TreeRow, i: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let current = Some(&row.path) == self.dir.as_ref();
+        let node = self.tree.get(&row.path);
+        let expanded = node.is_some_and(|n| n.expanded);
+        // 读过了以读到的为准，没读过看父文件夹读的时候的判断
+        let has_sub = match node.and_then(|n| n.children.as_ref()) {
+            Some(k) => !k.is_empty(),
+            None => row.has_sub,
+        };
+        let arrow_path = row.path.clone();
+        let open_path = row.path.clone();
+        div()
+            .id(("tree-row", i))
+            .w_full()
+            .h(px(TREE_ROW_H))
+            .flex()
+            .items_center()
+            .pl(px(8. + TREE_INDENT * row.depth as f32))
+            .pr_2()
+            .gap_1()
+            .text_xs()
+            .cursor_pointer()
+            .overflow_hidden()
+            .when(current, |d| d.bg(theme::selected()).text_color(theme::text()))
+            .when(!current, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::hover()).text_color(theme::text())))
+            .child(
+                // 三角：只管展开 / 收起，不打开文件夹
+                div()
+                    .id(("tree-arrow", i))
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(9.))
+                    .text_color(theme::muted())
+                    .hover(|s| s.text_color(theme::text()))
+                    .child(if !has_sub { "" } else if expanded { "▼" } else { "▶" })
+                    .when(has_sub, |d| {
+                        d.on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            v.toggle_tree_node(arrow_path.clone(), cx);
+                        }))
+                    }),
+            )
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(row.name.clone()))
+            .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
+                window.focus(&v.focus);
+                v.open_tree_dir(open_path.clone(), cx);
+                // 双击顺便展开 / 收起
+                if ev.click_count() >= 2 {
+                    v.toggle_tree_node(open_path.clone(), cx);
+                }
+            }))
+    }
+
     /// 看视频时左边的视频列表：缩略图、文件名、时长，正在播放的高亮，点一下切换
     fn video_list(&mut self, overlay: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let vids: Vec<usize> = self.entries.iter().enumerate().filter(|(_, e)| e.kind == Kind::Video).map(|(i, _)| i).collect();
@@ -2102,6 +2398,7 @@ impl Render for Viewer {
         let narrow = vp.width < px(SIDE_MIN_WINDOW);
         self.narrow = narrow;
         let side_docked = video_mode && self.show_sidebar && !fs && !narrow;
+        let tree_docked = self.mode == Mode::Grid && self.dir.is_some() && self.show_tree && !narrow;
         let side_peek = video_mode && fs && self.peek;
         self.side_state = match () {
             _ if side_docked => "列表",
@@ -2109,7 +2406,7 @@ impl Render for Viewer {
             _ if video_mode && self.show_sidebar && !fs && narrow => "窄",
             _ => "无",
         };
-        let side_w = if side_docked { px(SIDE_W) } else { px(0.) };
+        let side_w = if side_docked { px(SIDE_W) } else if tree_docked { px(TREE_W) } else { px(0.) };
         let bar_h = if hide_bar { px(0.) } else { px(BAR_H) };
         let stage = size((vp.width - panel_w - side_w).max(px(1.)), (vp.height - bar_h).max(px(1.)));
         if self.show_info {
@@ -2222,6 +2519,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ExtendDown, _, cx| v.extend(v.cols as isize, cx)))
             .on_action(cx.listener(|v, _: &CopyFiles, _, cx| v.copy_selected(cx)))
             .on_action(cx.listener(|v, _: &ToggleSidebar, _, cx| v.toggle_sidebar(cx)))
+            .on_action(cx.listener(|v, _: &OpenParent, _, cx| v.open_parent(cx)))
             // 全屏看视频时，鼠标碰到左边缘滑出视频列表，离开列表后收回
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
                 if !v.fullscreen || v.mode != Mode::Single || !v.current_is_video() {
@@ -2266,6 +2564,7 @@ impl Render for Viewer {
                     .flex_row()
                     .relative()
                     .when(side_docked, |d| d.child(self.video_list(false, cx)))
+                    .when(tree_docked, |d| d.child(self.tree_view(cx)))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(body))
                     .when(self.show_info, |d| d.child(self.info_panel(cx)))
                     .when(side_peek, |d| d.child(self.video_list(true, cx))),

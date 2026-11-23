@@ -163,6 +163,48 @@ pub fn scan(dir: &Path) -> std::io::Result<Vec<Entry>> {
 }
 
 /// 排序；`reverse` 把默认方向反过来（名称默认从 A 到 Z，其余默认新的、大的在前）
+/// 文件夹树里不显示的「文件夹」：其实是软件包（照片图库、App 等），点进去也没意义
+const PACKAGE_EXTS: &[&str] = &["app", "photoslibrary", "photolibrary", "aplibrary", "migratedphotolibrary", "bundle", "framework", "xcassets", "fcpbundle", "imovielibrary", "tvlibrary", "musiclibrary", "lrdata", "lrlibrary"];
+
+fn is_tree_dir(e: &std::fs::DirEntry) -> bool {
+    let name = e.file_name();
+    let name = name.to_string_lossy();
+    if name.starts_with('.') {
+        return false;
+    }
+    // 不跟随符号链接，免得绕圈
+    if !e.file_type().is_ok_and(|t| t.is_dir()) {
+        return false;
+    }
+    match name.rsplit_once('.') {
+        Some((_, ext)) => !PACKAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()),
+        None => true,
+    }
+}
+
+/// 文件夹树的一个子文件夹：路径、名字、里面还有没有子文件夹（决定显示不显示展开箭头）
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubDir {
+    pub path: PathBuf,
+    pub name: String,
+    pub has_sub: bool,
+}
+
+/// 列出子文件夹（按名称自然排序），顺便看看每个里面还有没有子文件夹
+pub fn subdirs(dir: &Path) -> std::io::Result<Vec<SubDir>> {
+    let mut out: Vec<SubDir> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(is_tree_dir)
+        .map(|e| {
+            let path = e.path();
+            let has_sub = std::fs::read_dir(&path).is_ok_and(|mut it| it.any(|c| c.is_ok_and(|c| is_tree_dir(&c))));
+            SubDir { name: e.file_name().to_string_lossy().into_owned(), path, has_sub }
+        })
+        .collect();
+    out.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    Ok(out)
+}
+
 pub fn sort(entries: &mut [Entry], key: SortKey, reverse: bool) {
     let by_name = |a: &Entry, b: &Entry| natural_cmp(&a.name, &b.name);
     entries.sort_by(|a, b| {
@@ -286,6 +328,22 @@ mod tests {
         assert_eq!(v, ["a.png", "B.png", "img1.jpg", "IMG2.jpg", "img02.jpg", "img10.jpg"]);
         assert_eq!(natural_cmp("x", "x"), Ordering::Equal);
         assert_eq!(natural_cmp("照片9", "照片10"), Ordering::Less);
+    }
+
+    #[test]
+    fn subfolders() {
+        let dir = std::env::temp_dir().join(format!("lumen-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["b10", "b9/深一层", "a", ".hidden", "Photos Library.photoslibrary/x"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("a/x.jpg"), b"x").unwrap();
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+        let s = subdirs(&dir).unwrap();
+        let names: Vec<_> = s.iter().map(|d| (d.name.as_str(), d.has_sub)).collect();
+        assert_eq!(names, [("a", false), ("b9", true), ("b10", false)]);
+        assert!(subdirs(&dir.join("没有")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
