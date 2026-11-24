@@ -460,7 +460,7 @@ fn read_texture(tex: &TextureRef, (w, h): (u32, u32)) -> Vec<u8> {
 }
 
 /// 输出缓冲池：420f、IOSurface 支持（gpui 能直接显示）、Metal 可用
-fn output_pool(w: u32, h: u32) -> Result<CVPixelBufferPool, String> {
+pub(crate) fn output_pool(w: u32, h: u32) -> Result<CVPixelBufferPool, String> {
     let key = |k| unsafe { CFString::wrap_under_get_rule(k) };
     let attrs: CFDictionary<CFString, CFType> = unsafe {
         CFDictionary::from_CFType_pairs(&[

@@ -37,7 +37,7 @@ actions!(
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
         SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
         ExtendNext, ExtendUp, ExtendDown, CopyFiles, ToggleSidebar, OpenParent, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
-        Reveal, ToggleInfo, ToggleSuperRes, SwitchFocus, TreeOpenStay, ToggleHelp, PageUp, PageDown, ExtendFirst, ExtendLast,
+        Reveal, ToggleInfo, ToggleSuperRes, ToggleInterp, SwitchFocus, TreeOpenStay, ToggleHelp, PageUp, PageDown, ExtendFirst, ExtendLast,
         ExtendPageUp, ExtendPageDown, PanLeft, PanRight, PanUp, PanDown
     ]
 );
@@ -264,6 +264,8 @@ pub struct Viewer {
     _watch: Option<(watch::Watcher, Task<()>)>,
     /// MetalFX 超分开关（S 键），图片和视频共用
     sr_on: bool,
+    /// 视频插帧开关（C 键），记在设置里
+    interp_on: bool,
     /// 图片超分：当前显示的结果、想要的请求、正在等待 / 计算的任务
     sharp: Option<Sharp>,
     sharp_want: Option<SharpKey>,
@@ -350,7 +352,7 @@ impl Viewer {
             renders: 0,
             scale_factor: 2.0,
             title: String::new(),
-            video: cx.new(VideoView::new),
+            video: cx.new(|cx| VideoView::new(p.interp, cx)),
             mode_at: anim::done(),
             switch_at: anim::done(),
             switch_dir: 1.0,
@@ -365,6 +367,7 @@ impl Viewer {
             _rescan: None,
             _watch: None,
             sr_on: true,
+            interp_on: p.interp,
             sharp: None,
             sharp_want: None,
             _sharp_task: None,
@@ -833,7 +836,15 @@ impl Viewer {
     }
 
     fn save_prefs(&self) {
-        prefs::save(&Prefs { sort: self.sort, reverse: self.reverse, show: self.show, sidebar: self.show_sidebar, tree: self.show_tree, look: theme::look() });
+        prefs::save(&Prefs {
+            sort: self.sort,
+            reverse: self.reverse,
+            show: self.show,
+            sidebar: self.show_sidebar,
+            tree: self.show_tree,
+            look: theme::look(),
+            interp: self.interp_on,
+        });
     }
 
     /// 排序方式或筛选条件变了：用现有的文件重新排一遍
@@ -1181,6 +1192,18 @@ impl Viewer {
         self.video.update(cx, |p, cx| p.set_superres(on, cx));
         if !self.current_is_video() {
             self.show_notice(if on { "超分：开（放大到超过 115% 时用 MetalFX 处理看得见的部分）" } else { "超分：关" }, cx);
+        }
+        cx.notify();
+    }
+
+    /// C 键：开关视频插帧，记在设置里
+    fn toggle_interp(&mut self, cx: &mut Context<Self>) {
+        self.interp_on = !self.interp_on;
+        let on = self.interp_on;
+        self.save_prefs();
+        self.video.update(cx, |p, cx| p.set_interp(on, cx));
+        if !self.current_is_video() {
+            self.show_notice(if on { "插帧：开（看视频时生效）" } else { "插帧：关" }, cx);
         }
         cx.notify();
     }
@@ -2755,6 +2778,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &SpeedUp, _, cx| v.video.update(cx, |p, cx| p.change_speed(1, cx))))
             .on_action(cx.listener(|v, _: &SpeedDown, _, cx| v.video.update(cx, |p, cx| p.change_speed(-1, cx))))
             .on_action(cx.listener(|v, _: &ToggleSuperRes, _, cx| v.toggle_superres(cx)))
+            .on_action(cx.listener(|v, _: &ToggleInterp, _, cx| v.toggle_interp(cx)))
             .on_action(cx.listener(|v, _: &Open, _, cx| v.prompt_open(cx)))
             .on_action(cx.listener(|v, _: &Trash, _, cx| v.trash_selected(cx)))
             .on_action(cx.listener(|v, _: &UndoTrash, _, cx| v.undo_trash(cx)))

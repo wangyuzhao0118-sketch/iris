@@ -6,6 +6,7 @@
 //! - 记住播放位置（见 `resume`）
 //! - 视频缩略图和时长（AVAssetImageGenerator）
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,6 +21,7 @@ use image::Frame;
 use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
+use crate::interp::{self, Interp, Out};
 use crate::superres::{self, SuperRes};
 use crate::theme::{self, z};
 use crate::{imageio, resume};
@@ -220,6 +222,8 @@ struct Native {
     player: Id,
     item: Id,
     output: Id,
+    /// 片源帧率（视频轨标称的），读不到是 0
+    fps: f32,
 }
 
 impl Native {
@@ -248,7 +252,8 @@ impl Native {
                 let _: () = msg_send![item, addOutput: output];
                 let player: Id = msg_send![class!(AVPlayer), playerWithPlayerItem: item];
                 let _: Id = msg_send![player, retain];
-                Some(Native { player, item, output })
+                let fps: f32 = first_track(asset, AVMediaTypeVideo).map(|t| msg_send![t, nominalFrameRate]).unwrap_or(0.0);
+                Some(Native { player, item, output, fps })
             };
             let _: () = msg_send![pool, drain];
             result
@@ -314,23 +319,37 @@ impl Native {
         }
     }
 
-    /// 取当前时刻应显示的新帧
-    fn frame(&self) -> Option<CVPixelBuffer> {
+    /// 视频现在播到的时刻（秒），按显示用的时钟算
+    fn now(&self) -> f64 {
         unsafe {
-            let host = CACurrentMediaTime();
-            let it: CMTime = msg_send![self.output, itemTimeForHostTime: host];
+            let it: CMTime = msg_send![self.output, itemTimeForHostTime: CACurrentMediaTime()];
+            CMTimeGetSeconds(it)
+        }
+    }
+
+    /// 取时刻不晚于 `at` 的最新一帧（上次取过的不再给），连同它该显示的时刻。
+    /// `at` 可以比现在晚一点：播放器会提前解码，插帧要靠这个提前拿到下一帧
+    fn fetch(&self, at: f64) -> Option<(f64, CVPixelBuffer)> {
+        unsafe {
+            let it = CMTimeMakeWithSeconds(at.max(0.0), 90000);
             let has: BOOL = msg_send![self.output, hasNewPixelBufferForItemTime: it];
             if has == NO {
                 return None;
             }
-            let pb: *mut c_void =
-                msg_send![self.output, copyPixelBufferForItemTime: it itemTimeForDisplay: std::ptr::null_mut::<CMTime>()];
+            let mut shown = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
+            let pb: *mut c_void = msg_send![self.output, copyPixelBufferForItemTime: it itemTimeForDisplay: &mut shown as *mut CMTime];
             if pb.is_null() {
                 return None;
             }
             let buf = CVPixelBuffer::wrap_under_create_rule(pb as CVPixelBufferRef);
-            (buf.get_pixel_format() == PIXEL_FORMAT_420F).then_some(buf)
+            let pts = seconds(shown).unwrap_or(at);
+            (buf.get_pixel_format() == PIXEL_FORMAT_420F).then_some((pts, buf))
         }
+    }
+
+    /// 取当前时刻应显示的新帧
+    fn frame(&self) -> Option<CVPixelBuffer> {
+        self.fetch(self.now()).map(|x| x.1)
     }
 }
 
@@ -408,6 +427,20 @@ pub struct VideoView {
     sr_target: Option<(u32, u32)>,
     /// 拖动改窗口大小时尺寸一直在变：新尺寸稳定一会儿再换（重建 MetalFX 放大器要十几毫秒）
     sr_pending: Option<((u32, u32), Instant)>,
+    /// 插帧（流畅模式）：用户开关（C 键，由 Viewer 管理并记在设置里）
+    interp_on: bool,
+    /// 插帧线程：第一次用到时创建；不支持或出错时记下原因
+    interp: Option<Result<Interp, String>>,
+    /// 已经拿到、还没到时间显示的帧（原帧和插出来的帧），按时刻排好
+    queue: VecDeque<Queued>,
+    /// 正在显示的帧的时刻
+    shown_pts: Option<f64>,
+    /// 最后拿到的原帧的时刻；新拿到的比它还早，说明跳转过
+    fetched_pts: Option<f64>,
+    /// 跳转、换视频时加一：插帧线程送回来的旧帧不要，跳转前后两段之间也不插
+    epoch: u64,
+    /// 每秒显示了多少原帧、多少插出来的帧
+    rate: FrameRate,
     /// 画面区域（逻辑像素）和缩放系数，渲染时量出来
     screen: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
     playing: bool,
@@ -437,6 +470,49 @@ pub struct VideoView {
     _quit: gpui::Subscription,
 }
 
+/// 排队等着显示的一帧
+struct Queued {
+    pts: f64,
+    buf: CVPixelBuffer,
+    /// 插出来的帧（不是解码出来的）
+    made: bool,
+}
+
+/// 按秒统计显示了多少帧
+#[derive(Default)]
+struct FrameRate {
+    since: Option<Instant>,
+    counting: (u32, u32),
+    /// 上一整秒：原帧数、插出来的帧数
+    last: (u32, u32),
+    /// 插出来但已经过了显示时间、没用上的帧（累计）
+    late: u32,
+    /// 最近一次插帧的耗时（ms）
+    ms: f64,
+}
+
+impl FrameRate {
+    fn shown(&mut self, made: bool) {
+        self.roll();
+        if made {
+            self.counting.1 += 1;
+        } else {
+            self.counting.0 += 1;
+        }
+    }
+
+    /// 满一秒就把计数挪到 `last`；超过两秒没有帧（暂停了）就清零
+    fn roll(&mut self) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let e = since.elapsed();
+        if e >= Duration::from_secs(1) {
+            self.last = if e < Duration::from_secs(2) { self.counting } else { (0, 0) };
+            self.counting = (0, 0);
+            self.since = Some(Instant::now());
+        }
+    }
+}
+
 /// 全屏时鼠标不动多久后隐藏控制栏
 const HIDE_CONTROLS_AFTER: Duration = Duration::from_secs(2);
 /// 单击和双击的分界
@@ -458,6 +534,13 @@ impl Drop for VideoView {
 /// 改窗口大小后，新尺寸保持这么久才重建超分
 const SR_RESIZE_SETTLE: Duration = Duration::from_millis(200);
 
+/// 插帧时提前多久取帧（秒）：要留出插一帧的时间（1080p 约 12 ms）再多些余量
+const LOOKAHEAD: f64 = 0.1;
+/// 插帧时取帧、换帧的间隔：48 / 60 帧每帧只有 16~20 ms，要查得勤一些才不抖
+const INTERP_POLL: Duration = Duration::from_millis(4);
+/// 平时的间隔
+const POLL: Duration = Duration::from_millis(15);
+
 pub const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
 pub fn fmt_time(s: f64) -> String {
@@ -473,7 +556,7 @@ pub fn is_unsupported(name: &str) -> bool {
 }
 
 impl VideoView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(interp_on: bool, cx: &mut Context<Self>) -> Self {
         // 退出程序时记下播放位置
         let quit = cx.on_app_quit(|v, _| {
             v.save_position();
@@ -490,6 +573,13 @@ impl VideoView {
             sr_state: None,
             sr_target: None,
             sr_pending: None,
+            interp_on,
+            interp: None,
+            queue: VecDeque::new(),
+            shown_pts: None,
+            fetched_pts: None,
+            epoch: 0,
+            rate: FrameRate::default(),
             screen: Rc::default(),
             playing: false,
             speed: 1.0,
@@ -517,7 +607,7 @@ impl VideoView {
         match &self.native {
             None => format!("关闭 error={:?}", self.error),
             Some(n) => format!(
-                "播放={} 位置={:.1} 速度={} 超分={} 有画面={} 封面={} 控制栏={} 提示={:?} error={:?}",
+                "播放={} 位置={:.1} 速度={} 超分={} 插帧={} 有画面={} 封面={} 控制栏={} 提示={:?} error={:?}",
                 self.playing,
                 n.current(),
                 self.speed,
@@ -526,6 +616,20 @@ impl VideoView {
                     (false, _, _) => "关".into(),
                     (true, Some((i, o, ms)), _) => format!("{}x{}->{}x{}({ms:.2}ms)", i.0, i.1, o.0, o.1),
                     (true, None, _) => "开(不需要)".into(),
+                },
+                match (self.interp_on, &self.interp, self.interp_blocked()) {
+                    (_, Some(Err(e)), _) => format!("不可用({e})"),
+                    (false, _, _) => "关".into(),
+                    (true, _, Some(why)) => format!("开(不插:{why})"),
+                    (true, _, None) => format!(
+                        "开 片源={:.0}帧 每秒原帧={} 插出={} 迟到={} 耗时={:.1}ms 队列={}",
+                        n.fps,
+                        self.rate.last.0,
+                        self.rate.last.1,
+                        self.rate.late,
+                        self.rate.ms,
+                        self.queue.len()
+                    ),
                 },
                 self.frame.is_some(),
                 self.poster.is_some(),
@@ -562,11 +666,12 @@ impl VideoView {
         self.pending_seek = resume::load(path);
         self.last_save = Instant::now();
         self._ticker = Some(cx.spawn(async move |this, cx| {
+            let mut wait = POLL;
             loop {
-                cx.background_executor().timer(Duration::from_millis(15)).await;
-                let alive = this.update(cx, |v, cx| v.poll(cx)).unwrap_or(false);
-                if !alive {
-                    break;
+                cx.background_executor().timer(wait).await;
+                match this.update(cx, |v, cx| v.poll(cx)) {
+                    Ok(Some(next)) => wait = next,
+                    _ => break,
                 }
             }
         }));
@@ -591,6 +696,12 @@ impl VideoView {
         self.raw = None;
         self.sr_state = None;
         self.sr_target = None;
+        self.restart_queue();
+        // 插帧线程占着显存，关掉视频就结束它（不支持的原因留着）
+        if matches!(self.interp, Some(Ok(_))) {
+            self.interp = None;
+        }
+        self.rate = FrameRate::default();
         self.playing = false;
         self.pos = 0.0;
         self.dur = None;
@@ -611,27 +722,25 @@ impl VideoView {
         self.last_save = Instant::now();
     }
 
-    /// 定时调用：取新帧、刷新进度。返回 false 表示播放器已关闭
-    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(n) = &self.native else { return false };
+    /// 定时调用：取新帧、刷新进度。返回下次隔多久再调用，None 表示播放器已关闭
+    fn poll(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        self.native.as_ref()?;
         let mut dirty = false;
-        let new_frame = n.frame();
-        if let Some(f) = new_frame {
-            self.raw = Some(f);
-            self.refresh_frame();
+        if self.pump() {
             dirty = true;
         } else if self.raw.is_some() && self.wanted_target() != self.sr_target {
             // 暂停时改了窗口大小：用原帧重新放大
             self.refresh_frame();
             dirty = true;
         }
-        let Some(n) = &self.native else { return false };
         if let Some(at) = self.pending_seek {
+            let n = self.native.as_ref()?;
             if n.status() == 1 {
                 let dur = n.duration();
                 // 记录比视频还长（文件被替换过）就不跳了
                 if dur.is_none_or(|d| at < d - 1.0) {
                     n.seek(at);
+                    self.restart_queue();
                     self.pos = at;
                     self.notice = Some((format!("从 {} 继续播放", fmt_time(at)), Instant::now()));
                 }
@@ -639,7 +748,9 @@ impl VideoView {
                 dirty = true;
             }
         }
+        let n = self.native.as_ref()?;
         if self.last_ui.elapsed() > Duration::from_millis(250) {
+            self.rate.roll();
             self.last_ui = Instant::now();
             self.pos = n.current();
             self.dur = n.duration();
@@ -668,6 +779,95 @@ impl VideoView {
         if dirty {
             cx.notify();
         }
+        Some(if self.interp_active() { INTERP_POLL } else { POLL })
+    }
+
+    /// 插帧开着但这个视频不插的原因；None 表示可以插
+    fn interp_blocked(&self) -> Option<String> {
+        if let Some(Err(e)) = &self.interp {
+            return Some(e.clone());
+        }
+        let n = self.native.as_ref()?;
+        if n.fps > interp::MAX_FPS {
+            return Some(format!("片源已经是 {:.0} 帧", n.fps));
+        }
+        if self.raw.as_ref().is_some_and(|r| (r.get_width() * r.get_height()) as u64 > interp::MAX_PIXELS) {
+            return Some("片源超过 1080p，插帧跟不上".into());
+        }
+        if n.fps * self.speed > interp::MAX_RATE {
+            return Some(format!("{}× 速度时不插帧", self.speed));
+        }
+        None
+    }
+
+    /// 现在要不要插帧：开着、正在播放、这个视频能插
+    fn interp_active(&self) -> bool {
+        self.interp_on && self.playing && self.native.is_some() && self.interp_blocked().is_none()
+    }
+
+    /// 跳转、换视频：排着的帧都不要了，插帧线程也从头来
+    fn restart_queue(&mut self) {
+        self.queue.clear();
+        self.shown_pts = None;
+        self.fetched_pts = None;
+        self.epoch += 1;
+    }
+
+    /// 取新帧、收插好的帧，到时间的就换上。返回画面有没有变。
+    ///
+    /// 插帧时提前 `LOOKAHEAD` 秒取帧交给插帧线程，插好的帧按时刻插进队列；
+    /// 不插帧时取的就是当前该显示的帧，队列里最多一帧，和以前一样。
+    fn pump(&mut self) -> bool {
+        let active = self.interp_active();
+        let Some(n) = &self.native else { return false };
+        let now = n.now();
+        let fetched = n.fetch(now + if active { LOOKAHEAD } else { 0.0 });
+        if let Some((pts, buf)) = fetched {
+            // 拿到比之前还早的帧：跳转过（或者播完从头开始），之前排着的都不要了
+            if self.fetched_pts.is_some_and(|p| pts <= p) {
+                self.restart_queue();
+            }
+            self.fetched_pts = Some(pts);
+            if active && (buf.get_width() * buf.get_height()) as u64 <= interp::MAX_PIXELS {
+                if let Ok(ip) = self.interp.get_or_insert_with(Interp::new) {
+                    ip.push(self.epoch, pts, &buf);
+                }
+            }
+            self.queue.push_back(Queued { pts, buf, made: false });
+        }
+        let mut failed = None;
+        if let Some(Ok(ip)) = &self.interp {
+            for out in ip.results() {
+                match out {
+                    Out::Frame { epoch, .. } if epoch != self.epoch => {}
+                    Out::Frame { pts, buf, ms, .. } => {
+                        self.rate.ms = ms;
+                        // 后面的帧已经显示了，这一帧就用不上了
+                        if self.shown_pts.is_some_and(|s| pts <= s) {
+                            self.rate.late += 1;
+                            continue;
+                        }
+                        let i = self.queue.partition_point(|q| q.pts < pts);
+                        self.queue.insert(i, Queued { pts, buf, made: true });
+                    }
+                    Out::Failed(e) => failed = Some(e),
+                }
+            }
+        }
+        if let Some(e) = failed {
+            self.notice = Some((format!("插帧不可用：{e}"), Instant::now()));
+            self.interp = Some(Err(e));
+        }
+        // 到时间的帧里取最新的一个显示（差 2 ms 以内算到了）
+        let mut pick = None;
+        while self.queue.front().is_some_and(|q| q.pts <= now + 0.002) {
+            pick = self.queue.pop_front();
+        }
+        let Some(q) = pick else { return false };
+        self.shown_pts = Some(q.pts);
+        self.rate.shown(q.made);
+        self.raw = Some(q.buf);
+        self.refresh_frame();
         true
     }
 
@@ -695,6 +895,7 @@ impl VideoView {
             None => secs.max(0.0),
         };
         n.seek(secs);
+        self.restart_queue();
         self.pos = secs;
         self.pending_seek = None;
         cx.notify();
@@ -723,7 +924,8 @@ impl VideoView {
         if let (Some(n), true) = (&self.native, self.playing) {
             n.play(self.speed);
         }
-        self.notice = Some((format!("{}× 速度", self.speed), Instant::now()));
+        let slow = self.native.as_ref().is_some_and(|n| self.interp_on && n.fps <= interp::MAX_FPS && n.fps * self.speed > interp::MAX_RATE);
+        self.notice = Some((format!("{}× 速度{}", self.speed, if slow { "（这个速度不插帧）" } else { "" }), Instant::now()));
         cx.notify();
     }
 
@@ -794,6 +996,32 @@ impl VideoView {
             (_, false, _) => "超分：关（原画面线性放大）".to_string(),
             (_, true, Some((i, o, _))) => format!("超分：开　{}×{} → {}×{}（MetalFX）", i.0, i.1, o.0, o.1),
             (_, true, None) => "超分：开（画面已经够清楚，当前不需要放大）".to_string(),
+        };
+        self.notice = Some((text, Instant::now()));
+        cx.notify();
+    }
+
+    /// 开关插帧（C 键；开关状态由 Viewer 管理并记在设置里）
+    pub fn set_interp(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.interp_on = on;
+        if !on && matches!(self.interp, Some(Ok(_))) {
+            self.interp = None;
+        }
+        if on && self.interp.is_none() {
+            if let Err(e) = interp::supported() {
+                self.interp = Some(Err(e));
+            }
+        }
+        if self.native.is_none() {
+            return;
+        }
+        let fps = self.native.as_ref().map(|n| n.fps).unwrap_or(0.0);
+        let text = match (&self.interp, on, self.interp_blocked()) {
+            (Some(Err(e)), _, _) => format!("插帧不可用：{e}"),
+            (_, false, _) => "插帧：关".to_string(),
+            (_, true, Some(why)) => format!("插帧：开（{why}，这个视频不插）"),
+            (_, true, None) if fps > 0.0 => format!("插帧：开　{fps:.0} 帧 → {:.0} 帧（VideoToolbox）", fps * 2.0),
+            (_, true, None) => "插帧：开（VideoToolbox）".to_string(),
         };
         self.notice = Some((text, Instant::now()));
         cx.notify();
@@ -934,6 +1162,17 @@ impl VideoView {
                         .when(self.sr_state.is_some(), |d| d.text_color(theme::accent()))
                         .on_click(dispatch(Box::new(crate::viewer::ToggleSuperRes))),
                     )
+                    .child({
+                        let making = self.interp_on && self.rate.last.1 > 0;
+                        ctl("v-interp", match (self.interp_on, &self.interp) {
+                            (_, Some(Err(_))) => "插帧 不可用",
+                            (false, _) => "插帧 关",
+                            (true, _) if making => "插帧 2×",
+                            (true, _) => "插帧 开",
+                        })
+                        .when(making, |d| d.text_color(theme::accent()))
+                        .on_click(dispatch(Box::new(crate::viewer::ToggleInterp)))
+                    })
                     .child(ctl("v-speed", format!("{}×", self.speed)).on_click(cx.listener(|v, _, _, cx| v.change_speed(0, cx))))
                     .child(
                         ctl("v-mute", if self.muted { "静音" } else { "声音" })
@@ -1133,4 +1372,77 @@ pub fn selftest(path: &Path) {
         }
     }
     println!("status={} 时长={:?} 位置={:.2} 3 秒取到 {frames} 帧 画面={:?}", n.status(), n.duration(), n.current(), last);
+}
+
+/// `iris --selftest-interp 视频 导出目录`：不开窗口播放 3 秒，提前取帧交给插帧线程，
+/// 打印插了多少帧、每帧耗时、有多少赶在该显示之前送到，再把一组「前一帧、插出来的帧、后一帧」导出成 PNG
+pub fn selftest_interp(path: &Path, dir: &Path) {
+    use crate::superres::yuv_to_bgra;
+    use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
+    let Some(n) = Native::open(path) else {
+        println!("无法打开 {}", path.display());
+        return;
+    };
+    let ip = match Interp::new() {
+        Ok(i) => i,
+        Err(e) => return println!("插帧不可用：{e}"),
+    };
+    n.set_muted(true);
+    n.play(1.0);
+    let start = Instant::now();
+    let mut recent: std::collections::VecDeque<(f64, CVPixelBuffer)> = Default::default();
+    let (mut originals, mut made, mut on_time, mut ms) = (0, 0, 0, Vec::new());
+    let mut sample = None;
+    while start.elapsed() < Duration::from_secs(3) {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, INTERP_POLL, false);
+        let now = n.now();
+        if let Some((pts, buf)) = n.fetch(now + LOOKAHEAD) {
+            originals += 1;
+            ip.push(0, pts, &buf);
+            recent.push_back((pts, buf));
+            if recent.len() > 8 {
+                recent.pop_front();
+            }
+        }
+        for out in ip.results() {
+            match out {
+                Out::Frame { pts, buf, ms: t, .. } => {
+                    made += 1;
+                    ms.push(t);
+                    if pts > n.now() {
+                        on_time += 1;
+                    }
+                    if made == 20 {
+                        let before = recent.iter().rev().find(|x| x.0 < pts).cloned();
+                        let after = recent.iter().find(|x| x.0 > pts).cloned();
+                        sample = Some((before, (pts, buf), after));
+                    }
+                }
+                Out::Failed(e) => return println!("插帧失败：{e}"),
+            }
+        }
+    }
+    n.pause();
+    ms.sort_by(f64::total_cmp);
+    let avg = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
+    println!(
+        "片源 {:.2} 帧/秒，3 秒取到原帧 {originals} 帧，插出 {made} 帧（{on_time} 帧赶在显示之前），每帧平均 {avg:.1} ms，最慢 {:.1} ms",
+        n.fps,
+        ms.last().copied().unwrap_or(0.0)
+    );
+    let Some((a, (pts, mid), b)) = sample else { return println!("没取到样本") };
+    let save = |name: &str, buf: &CVPixelBuffer, t: f64| {
+        let (w, h, px) = yuv_to_bgra(buf);
+        let img = image::RgbaImage::from_raw(w, h, px).expect("尺寸不对");
+        let p = dir.join(name);
+        std::fs::write(&p, imageio::encode_png(&img).expect("编码失败")).expect("写文件失败");
+        println!("已导出 {}（{t:.3} 秒）", p.display());
+    };
+    if let Some((t, f)) = a {
+        save("interp-a.png", &f, t);
+    }
+    save("interp-mid.png", &mid, pts);
+    if let Some((t, f)) = b {
+        save("interp-b.png", &f, t);
+    }
 }

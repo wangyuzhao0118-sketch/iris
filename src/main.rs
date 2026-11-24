@@ -2,7 +2,7 @@
 //!
 //! 用法：`iris [文件夹或文件]`
 //! 调试：`iris --selftest-decode 路径…` 只解码并打印耗时，不打开窗口；
-//! `iris --selftest-video 路径` 取缩略图并播放 3 秒。
+//! `iris --selftest-video 路径` 取缩略图并播放 3 秒；`iris --selftest-interp 视频 导出目录` 试插帧。
 mod anim;
 mod help;
 mod imageio;
@@ -16,6 +16,7 @@ mod resume;
 mod search;
 mod settings;
 mod superres;
+mod interp;
 mod theme;
 mod viewer;
 mod watch;
@@ -148,6 +149,7 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
         "undo" => Box::new(UndoTrash),
         "info" => Box::new(ToggleInfo),
         "superres" => Box::new(ToggleSuperRes),
+        "interp" => Box::new(ToggleInterp),
         "tab" => Box::new(SwitchFocus),
         "space-tree" => Box::new(TreeOpenStay),
         "help" => Box::new(ToggleHelp),
@@ -180,6 +182,10 @@ fn main() {
     if args.len() == 5 && args[0] == "--selftest-superres" {
         let n = |i: usize| args[i].parse::<u32>().expect("宽高要是数字");
         return player::selftest_superres(std::path::Path::new(&args[1]), (n(2), n(3)), std::path::Path::new(&args[4]));
+    }
+    // --selftest-interp 视频 导出目录
+    if args.len() == 3 && args[0] == "--selftest-interp" {
+        return player::selftest_interp(std::path::Path::new(&args[1]), std::path::Path::new(&args[2]));
     }
     if args.len() == 2 && args[0] == "--selftest-video" {
         return player::selftest(std::path::Path::new(&args[1]));
@@ -314,6 +320,7 @@ fn main() {
             KeyBinding::new("enter", Back, Some("Video")),
             KeyBinding::new("m", ToggleMute, Some("Video")),
             KeyBinding::new("s", ToggleSuperRes, Some("Video")),
+            KeyBinding::new("c", ToggleInterp, Some("Video")),
             KeyBinding::new("l", ToggleSidebar, Some("Video")),
             KeyBinding::new("]", SpeedUp, Some("Video")),
             KeyBinding::new("[", SpeedDown, Some("Video")),
@@ -378,6 +385,7 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("显示信息", ToggleInfo),
                     MenuItem::action("超分（MetalFX）", ToggleSuperRes),
+                    MenuItem::action("视频插帧", ToggleInterp),
                     MenuItem::action("侧栏（文件夹 / 视频列表）", ToggleSidebar),
                     MenuItem::action("全屏", ToggleFullscreen),
                     MenuItem::separator(),

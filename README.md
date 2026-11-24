@@ -63,6 +63,17 @@ gpui 只能显示 420f（YUV）格式的视频帧，所以每帧先用计算着�
 
 打开的文件夹会被监听：在 Finder 里新增、删除、改名或覆盖文件，网格会自动刷新。按 I 打开信息面板，可以看到尺寸、颜色、相机、镜头、光圈快门 ISO、GPS 坐标；视频则显示编码、帧率、码率和音频参数。
 
+## 插帧（流畅模式）
+
+24 / 25 / 30 帧的视频在相邻两帧正中间补一帧，播出来是 48 / 50 / 60 帧，镜头平移、运动画面更顺。用的是 macOS 15.4 起系统自带的 VideoToolbox 插帧（`VTFrameRateConversion`），默认开着，按 C 或点控制栏里的「插帧」开关，设置会记住；正在插帧时按钮显示「插帧 2×」。
+
+- 只处理 1080p 及以下的片源：实测（M6 Mac mini）1080p 插一帧约 12～27 ms，4K 要 40 多毫秒，跟不上。
+- 50 / 60 帧的片源本来就流畅，不插；帧率 × 播放速度超过 40（比如 24 帧开 2 倍速）也不插。不插的时候按 C 会说明原因。
+- 插帧在单独的线程上做，不卡界面。播放器提前约 0.1 秒取帧（`AVPlayerItemVideoOutput` 可以取未来时刻的帧），插好的帧按时刻排队，到点再换上；插帧时每 4 ms 查一次该换哪一帧。
+- 插帧只收半精度 RGBA（`RGhA`），所以每帧先用 `VTPixelTransferSession` 从 420f 转过去，插完再转回 420f，两次各约 0.6 ms。转换前把原帧的色彩信息（YCbCr 矩阵、原色）抄过去，SD 视频也不偏色。
+- 插出来的帧和原帧一样走超分。
+- 运动很快、有遮挡的地方，插出来的帧边缘偶尔会有一点变形；不喜欢「肥皂剧效果」可以关掉。
+
 ## 运行
 
 ```bash
@@ -115,6 +126,7 @@ cargo run --release -- ~/Pictures
 | 视频 | [ / ] | 减速 / 加速（0.5× ~ 3×） |
 | 视频 | M | 静音 |
 | 视频 | S | 开关 MetalFX 超分 |
+| 视频 | C | 开关插帧（24 / 30 帧变 48 / 60 帧） |
 | 视频 | Esc | 回到网格 |
 | 任意 | ? | 快捷键面板（列出当前位置能用的键；菜单 显示 → 键盘快捷键） |
 | 任意 | I | 显示 / 隐藏信息面板 |
@@ -136,6 +148,8 @@ cargo run --release -- --selftest-decode a.jpg b.heic
 cargo run --release -- --selftest-video a.mp4
 # 超分自测：取一帧放大到 2560×1440，打印耗时，并导出原帧、线性放大、MetalFX 放大三张 PNG 到 /tmp/sr
 cargo run --release -- --selftest-superres a.mp4 2560 1440 /tmp/sr
+# 插帧自测：不开窗口播放 3 秒，打印插了多少帧、每帧耗时、多少帧赶在显示之前，并导出前一帧、插出来的帧、后一帧三张 PNG
+cargo run --release -- --selftest-interp a.mp4 /tmp/fi
 # 图片超分自测：先缩小 3 倍再放大回来，打印线性插值和 MetalFX 相对原图的 PSNR，并导出中间一块的对比图
 cargo run --release -- --selftest-superres-image a.jpg 3 /tmp/isr
 # 启动后每 0.8 秒执行一个动作，并在终端打印当前状态，方便截图检查
@@ -148,6 +162,8 @@ cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images
 cargo run --release -- ~/Pictures --debug-actions settings:text,look:theme=light,look:size=l,settings:close
 # 键盘：tab 切到文件夹树，space-tree 在树里打开不离开，help 快捷键面板，page-up/down、extend-first/last、pan-left/right/up/down
 cargo run --release -- ~/Pictures --debug-actions tab,down,next,enter,help,back,page-down
+# 视频：interp 开关插帧，状态里的「插帧=」显示每秒原帧数、插出的帧数、迟到的帧数和插一帧的耗时
+cargo run --release -- a.mp4 --debug-actions wait,wait,interp,wait,speed-up,speed-up
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
 IRIS_SLOW_ANIM=8 IRIS_CACHE_DIR=/tmp/iris-cache cargo run --release -- ~/Pictures
 # 打印启动、扫描和每次翻图的耗时；--debug-interval 调小动作间隔，模拟按住方向键
@@ -179,3 +195,4 @@ IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-acti
 - [x] 设置窗口（⌘,）：深色 / 浅色 / 跟随系统主题、看图背景、界面字体、字号
 - [x] 主题新增纸张、雾蓝、石墨、午夜、森林五套
 - [x] 键盘操作：文件夹树（Tab 切换焦点）、? 快捷键面板、网格翻页、放大后 ⇧ + 方向键平移
+- [x] 视频插帧（VideoToolbox）：1080p 及以下、30 帧左右的视频补成 2 倍帧率，C 键开关

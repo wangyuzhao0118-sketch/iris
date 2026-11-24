@@ -17,11 +17,13 @@ pub struct Prefs {
     pub tree: bool,
     /// 主题、看图背景、字体、字号
     pub look: Look,
+    /// 视频插帧（流畅模式）
+    pub interp: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sort: SortKey::Name, reverse: false, show: Show::All, sidebar: true, tree: true, look: Look::default() }
+        Prefs { sort: SortKey::Name, reverse: false, show: Show::All, sidebar: true, tree: true, look: Look::default(), interp: true }
     }
 }
 
@@ -41,6 +43,7 @@ fn parse(text: &str) -> Prefs {
             "show" => p.show = Show::from_id(v).unwrap_or(p.show),
             "sidebar" => p.sidebar = v != "0",
             "tree" => p.tree = v != "0",
+            "interp" => p.interp = v != "0",
             "theme" => p.look.mode = theme::Mode::from_id(v).unwrap_or(p.look.mode),
             "stage" => p.look.stage = theme::Stage::from_id(v).unwrap_or(p.look.stage),
             "font" if !v.is_empty() => p.look.font = v.to_string(),
@@ -54,12 +57,13 @@ fn parse(text: &str) -> Prefs {
 fn render(p: &Prefs) -> String {
     let l = &p.look;
     format!(
-        "sort={}\nreverse={}\nshow={}\nsidebar={}\ntree={}\ntheme={}\nstage={}\nfont={}\nsize={}\n",
+        "sort={}\nreverse={}\nshow={}\nsidebar={}\ntree={}\ninterp={}\ntheme={}\nstage={}\nfont={}\nsize={}\n",
         p.sort.id(),
         p.reverse as u8,
         p.show.id(),
         p.sidebar as u8,
         p.tree as u8,
+        p.interp as u8,
         l.mode.id(),
         l.stage.id(),
         l.font,
@@ -129,7 +133,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let look = Look { mode: theme::Mode::System, stage: theme::Stage::Gray, font: "PingFang SC".into(), size: theme::Size::Large };
-        let p = Prefs { sort: SortKey::Taken, reverse: true, show: Show::Videos, sidebar: false, tree: false, look };
+        let p = Prefs { sort: SortKey::Taken, reverse: true, show: Show::Videos, sidebar: false, tree: false, look, interp: false };
         assert_eq!(parse(&render(&p)), p);
         assert_eq!(parse("sort=什么\nshow=images\n乱写"), Prefs { show: Show::Images, ..Prefs::default() });
         assert_eq!(parse(""), Prefs::default());
