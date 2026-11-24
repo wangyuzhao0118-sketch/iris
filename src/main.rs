@@ -4,6 +4,7 @@
 //! 调试：`iris --selftest-decode 路径…` 只解码并打印耗时，不打开窗口；
 //! `iris --selftest-video 路径` 取缩略图并播放 3 秒。
 mod anim;
+mod help;
 mod imageio;
 mod library;
 mod macos;
@@ -147,6 +148,17 @@ fn debug_action(name: &str) -> Option<Box<dyn gpui::Action>> {
         "undo" => Box::new(UndoTrash),
         "info" => Box::new(ToggleInfo),
         "superres" => Box::new(ToggleSuperRes),
+        "tab" => Box::new(SwitchFocus),
+        "space-tree" => Box::new(TreeOpenStay),
+        "help" => Box::new(ToggleHelp),
+        "page-up" => Box::new(PageUp),
+        "page-down" => Box::new(PageDown),
+        "extend-first" => Box::new(ExtendFirst),
+        "extend-last" => Box::new(ExtendLast),
+        "pan-left" => Box::new(PanLeft),
+        "pan-right" => Box::new(PanRight),
+        "pan-up" => Box::new(PanUp),
+        "pan-down" => Box::new(PanDown),
         "wait" => return Some(Box::new(gpui::NoAction)),
         _ => return None,
     })
@@ -228,6 +240,40 @@ fn main() {
             KeyBinding::new("shift-right", ExtendNext, Some("Grid")),
             KeyBinding::new("shift-up", ExtendUp, Some("Grid")),
             KeyBinding::new("shift-down", ExtendDown, Some("Grid")),
+            KeyBinding::new("pageup", PageUp, Some("Grid")),
+            KeyBinding::new("pagedown", PageDown, Some("Grid")),
+            KeyBinding::new("shift-home", ExtendFirst, Some("Grid")),
+            KeyBinding::new("shift-end", ExtendLast, Some("Grid")),
+            KeyBinding::new("shift-pageup", ExtendPageUp, Some("Grid")),
+            KeyBinding::new("shift-pagedown", ExtendPageDown, Some("Grid")),
+            KeyBinding::new("tab", SwitchFocus, Some("Grid")),
+            KeyBinding::new("shift-tab", SwitchFocus, Some("Grid")),
+            // 文件夹树（Tab 切过来以后）
+            KeyBinding::new("up", Up, Some("Tree")),
+            KeyBinding::new("down", Down, Some("Tree")),
+            KeyBinding::new("left", Prev, Some("Tree")),
+            KeyBinding::new("right", Next, Some("Tree")),
+            KeyBinding::new("home", First, Some("Tree")),
+            KeyBinding::new("end", Last, Some("Tree")),
+            KeyBinding::new("pageup", PageUp, Some("Tree")),
+            KeyBinding::new("pagedown", PageDown, Some("Tree")),
+            KeyBinding::new("enter", Enter, Some("Tree")),
+            KeyBinding::new("space", TreeOpenStay, Some("Tree")),
+            KeyBinding::new("escape", Back, Some("Tree")),
+            KeyBinding::new("tab", SwitchFocus, Some("Tree")),
+            KeyBinding::new("shift-tab", SwitchFocus, Some("Tree")),
+            KeyBinding::new("l", ToggleSidebar, Some("Tree")),
+            KeyBinding::new("f", ToggleFullscreen, Some("Tree")),
+            KeyBinding::new("i", ToggleInfo, Some("Tree")),
+            KeyBinding::new("/", Find, Some("Tree")),
+            // 快捷键面板：各处都能打开，打开时只认关闭的键
+            KeyBinding::new("?", ToggleHelp, Some("Grid")),
+            KeyBinding::new("?", ToggleHelp, Some("Tree")),
+            KeyBinding::new("?", ToggleHelp, Some("Single")),
+            KeyBinding::new("?", ToggleHelp, Some("Video")),
+            KeyBinding::new("?", ToggleHelp, Some("Help")),
+            KeyBinding::new("escape", Back, Some("Help")),
+            KeyBinding::new("enter", Back, Some("Help")),
             KeyBinding::new("i", ToggleInfo, Some("Single")),
             KeyBinding::new("i", ToggleInfo, Some("Video")),
             // 单张
@@ -249,6 +295,10 @@ fn main() {
             KeyBinding::new("1", ZoomActual, Some("Single")),
             KeyBinding::new("f", ToggleFullscreen, Some("Single")),
             KeyBinding::new("s", ToggleSuperRes, Some("Single")),
+            KeyBinding::new("shift-left", PanLeft, Some("Single")),
+            KeyBinding::new("shift-right", PanRight, Some("Single")),
+            KeyBinding::new("shift-up", PanUp, Some("Single")),
+            KeyBinding::new("shift-down", PanDown, Some("Single")),
             // 视频：← → 快退快进，↑ ↓ 切换文件
             KeyBinding::new("space", PlayPause, Some("Video")),
             KeyBinding::new("k", PlayPause, Some("Video")),
@@ -330,6 +380,8 @@ fn main() {
                     MenuItem::action("超分（MetalFX）", ToggleSuperRes),
                     MenuItem::action("侧栏（文件夹 / 视频列表）", ToggleSidebar),
                     MenuItem::action("全屏", ToggleFullscreen),
+                    MenuItem::separator(),
+                    MenuItem::action("键盘快捷键", ToggleHelp),
                 ],
             },
         ]);

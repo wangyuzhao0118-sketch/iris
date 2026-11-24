@@ -92,12 +92,19 @@ cargo run --release -- ~/Pictures
 | 网格 | L | 显示 / 收起文件夹树 |
 | 任意 | ⌘↑ | 打开上一级文件夹 |
 | 网格 | Home / End | 第一个 / 最后一个 |
+| 网格 | PageUp / PageDown | 翻一屏 |
+| 网格 | ⇧Home / ⇧End / ⇧PageUp / ⇧PageDown | 选择一直扩展到开头 / 结尾 / 一屏 |
+| 网格 | Tab | 键盘切到文件夹树（树收起着会先打开） |
+| 文件夹树 | ↑ ↓ / PageUp PageDown / Home End | 移动光标 |
+| 文件夹树 | → / ← | 展开，再按进到子文件夹 / 收起，再按回到上一级（在根上再按，树往上一层） |
+| 文件夹树 | 回车 / 空格 | 打开文件夹并回到网格 / 打开文件夹，留在树里 |
+| 文件夹树 | Tab / Esc | 回到网格 |
 | 单张 | ← → / 空格 | 上一张 / 下一张 |
 | 单张 | Esc | 回到网格 |
 | 单张 | = / - | 放大 / 缩小 |
 | 单张 | 0 / 1 | 适应窗口 / 实际像素 |
 | 单张 | 滚轮，或 ⌘ + 触控板滚动 | 以光标为中心缩放 |
-| 单张 | 拖拽，或触控板滚动 | 放大后平移 |
+| 单张 | 拖拽、触控板滚动，或 ⇧ + 方向键 | 放大后平移 |
 | 单张 | 双击 | 在适应窗口和实际像素之间切换 |
 | 单张 | S | 开关 MetalFX 超分（放大超过 115% 时生效） |
 | 视频 | 空格 / K / 单击画面 | 播放 / 暂停 |
@@ -109,6 +116,7 @@ cargo run --release -- ~/Pictures
 | 视频 | M | 静音 |
 | 视频 | S | 开关 MetalFX 超分 |
 | 视频 | Esc | 回到网格 |
+| 任意 | ? | 快捷键面板（列出当前位置能用的键；菜单 显示 → 键盘快捷键） |
 | 任意 | I | 显示 / 隐藏信息面板 |
 | 任意 | ⌘⌫ | 移到废纸篓（网格里多选时一起） |
 | 任意 | ⌘Z | 撤销移到废纸篓（放回原处） |
@@ -138,6 +146,8 @@ cargo run --release -- ~/Pictures --debug-actions parent,tree-toggle:1,tree-open
 cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images,search:海边,clear,click:0,shift-click:3,cmd-click:1
 # 设置：settings:look / settings:text 打开到某一页，look:项=值 直接改外观（theme=dark|light|system|paper|mist|graphite|midnight|forest，stage=theme|black|dark|gray，size=s|m|l|xl，font=字体名|system）
 cargo run --release -- ~/Pictures --debug-actions settings:text,look:theme=light,look:size=l,settings:close
+# 键盘：tab 切到文件夹树，space-tree 在树里打开不离开，help 快捷键面板，page-up/down、extend-first/last、pan-left/right/up/down
+cargo run --release -- ~/Pictures --debug-actions tab,down,next,enter,help,back,page-down
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
 IRIS_SLOW_ANIM=8 IRIS_CACHE_DIR=/tmp/iris-cache cargo run --release -- ~/Pictures
 # 打印启动、扫描和每次翻图的耗时；--debug-interval 调小动作间隔，模拟按住方向键
@@ -168,3 +178,4 @@ IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-acti
 - [x] 改名 Iris（Ir），图标改成和 Lithium 一样的元素符号样式，旧数据自动迁移
 - [x] 设置窗口（⌘,）：深色 / 浅色 / 跟随系统主题、看图背景、界面字体、字号
 - [x] 主题新增纸张、雾蓝、石墨、午夜、森林五套
+- [x] 键盘操作：文件夹树（Tab 切换焦点）、? 快捷键面板、网格翻页、放大后 ⇧ + 方向键平移

@@ -18,6 +18,7 @@ use gpui::{
 };
 
 use crate::anim;
+use crate::help;
 use crate::imageio;
 use crate::library::{self, Entry, Kind, Show, SortKey, fmt_bytes};
 use crate::macos;
@@ -36,7 +37,8 @@ actions!(
         Open, ToggleFullscreen, Prev, Next, Up, Down, First, Last, Enter, Back, ZoomIn, ZoomOut, ZoomFit, ZoomActual, SortName,
         SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
         ExtendNext, ExtendUp, ExtendDown, CopyFiles, ToggleSidebar, OpenParent, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
-        Reveal, ToggleInfo, ToggleSuperRes
+        Reveal, ToggleInfo, ToggleSuperRes, SwitchFocus, TreeOpenStay, ToggleHelp, PageUp, PageDown, ExtendFirst, ExtendLast,
+        ExtendPageUp, ExtendPageDown, PanLeft, PanRight, PanUp, PanDown
     ]
 );
 
@@ -123,6 +125,24 @@ struct Sharp {
     gpu_ms: f64,
 }
 
+/// 文件夹树里的键盘操作
+#[derive(Clone, Copy)]
+enum TreeKey {
+    Up,
+    Down,
+    First,
+    Last,
+    PageUp,
+    PageDown,
+    /// 展开，已经展开就进到第一个子文件夹
+    Right,
+    /// 收起，已经收起就回到上一级
+    Left,
+}
+
+/// 单张看图时 ⇧ + 方向键一次平移舞台的几分之一
+const PAN_FRACTION: f32 = 0.2;
+
 /// 底部提示显示多久
 const NOTICE_MS: u64 = 3000;
 
@@ -187,6 +207,13 @@ pub struct Viewer {
     tree: HashMap<PathBuf, TreeNode>,
     tree_scroll: UniformListScrollHandle,
     tree_reveal: bool,
+    /// 键盘焦点在文件夹树上（Tab 切换）；树里的光标行（None 表示当前文件夹那一行）
+    tree_focus: bool,
+    tree_cursor: Option<PathBuf>,
+    /// 快捷键面板（? 键）
+    show_help: bool,
+    /// 上一帧网格格子的边长，PageUp / PageDown 算一屏有几行用
+    cell: f32,
     side_state: &'static str,
     error: Option<String>,
     mode: Mode,
@@ -298,6 +325,10 @@ impl Viewer {
             tree: HashMap::new(),
             tree_scroll: UniformListScrollHandle::new(),
             tree_reveal: false,
+            tree_focus: false,
+            tree_cursor: None,
+            show_help: false,
+            cell: MIN_CELL,
             side_state: "无",
             error: None,
             mode: Mode::Grid,
@@ -364,12 +395,18 @@ impl Viewer {
                 format!("{}{open}{mark}{}", "  ".repeat(r.depth), r.name)
             })
             .collect();
+        let cursor = self.tree_focus.then(|| {
+            let rows = self.tree_rows();
+            rows.get(self.tree_cursor_index(&rows)).map(|r| r.name.clone()).unwrap_or_default()
+        });
         format!(
-            "renders={} mode={:?} 全屏={} 侧栏={} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            "renders={} mode={:?} 全屏={} 侧栏={} 树焦点={cursor:?} 面板={} pan={:?} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
             self.renders,
             self.mode,
             self.fullscreen,
             self.side_state,
+            self.show_help,
+            (f32::from(self.pan.x).round(), f32::from(self.pan.y).round()),
             self.entries.len(),
             self.all.len(),
             self.sort.id(),
@@ -508,6 +545,115 @@ impl Viewer {
         self.open_path(&parent, cx);
     }
 
+    // ------------------------------------------------------------------ 文件夹树：键盘
+
+    /// 光标在第几行：没设过或那一行已经看不见时落在当前文件夹，再不行落在根
+    fn tree_cursor_index(&self, rows: &[TreeRow]) -> usize {
+        let find = |p: Option<&PathBuf>| p.and_then(|p| rows.iter().position(|r| &r.path == p));
+        find(self.tree_cursor.as_ref()).or_else(|| find(self.dir.as_ref())).unwrap_or(0)
+    }
+
+    /// 有没有子文件夹：读过了以读到的为准，没读过看父文件夹读的时候的判断
+    fn row_has_sub(&self, row: &TreeRow) -> bool {
+        match self.tree.get(&row.path).and_then(|n| n.children.as_ref()) {
+            Some(k) => !k.is_empty(),
+            None => row.has_sub,
+        }
+    }
+
+    /// 把光标移到第 `i` 行，并让它露出来（往上移贴顶，往下移贴底，看得见就不滚）
+    fn tree_move_to(&mut self, i: usize, rows: &[TreeRow], cx: &mut Context<Self>) {
+        let Some(r) = rows.get(i) else { return };
+        let old = self.tree_cursor_index(rows);
+        self.tree_cursor = Some(r.path.clone());
+        self.tree_scroll.scroll_to_item(i, if i < old { ScrollStrategy::Top } else { ScrollStrategy::Bottom });
+        cx.notify();
+    }
+
+    /// Tab：键盘焦点在网格和文件夹树之间切换；树收起着就先打开
+    fn switch_focus(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Grid || self.dir.is_none() {
+            return;
+        }
+        if self.tree_focus {
+            self.tree_focus = false;
+            cx.notify();
+            return;
+        }
+        if self.narrow {
+            self.show_notice("窗口太窄放不下文件夹树，把窗口拉宽一些再按 Tab", cx);
+            return;
+        }
+        if !self.show_tree {
+            self.show_tree = true;
+            self.save_prefs();
+        }
+        self.tree_focus = true;
+        // 光标从当前文件夹开始
+        self.tree_cursor = self.dir.clone();
+        self.tree_reveal = true;
+        cx.notify();
+    }
+
+    fn tree_key(&mut self, key: TreeKey, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let i = self.tree_cursor_index(&rows);
+        let last = rows.len() - 1;
+        // 一屏能放几行（减去树顶上的标题栏）
+        let page = ((f32::from(self.stage.height) - 32.) / z(TREE_ROW_H)).floor().max(1.) as usize;
+        let row = rows[i].clone();
+        let expanded = self.tree.get(&row.path).is_some_and(|n| n.expanded);
+        match key {
+            TreeKey::Up => self.tree_move_to(i.saturating_sub(1), &rows, cx),
+            TreeKey::Down => self.tree_move_to((i + 1).min(last), &rows, cx),
+            TreeKey::First => self.tree_move_to(0, &rows, cx),
+            TreeKey::Last => self.tree_move_to(last, &rows, cx),
+            TreeKey::PageUp => self.tree_move_to(i.saturating_sub(page), &rows, cx),
+            TreeKey::PageDown => self.tree_move_to((i + page).min(last), &rows, cx),
+            TreeKey::Right if !expanded => {
+                if self.row_has_sub(&row) {
+                    self.toggle_tree_node(row.path, cx);
+                }
+            }
+            TreeKey::Right => {
+                if rows.get(i + 1).is_some_and(|r| r.depth > row.depth) {
+                    self.tree_move_to(i + 1, &rows, cx);
+                }
+            }
+            TreeKey::Left if expanded && self.row_has_sub(&row) => self.toggle_tree_node(row.path, cx),
+            TreeKey::Left if row.depth > 0 => {
+                if let Some(p) = rows[..i].iter().rposition(|r| r.depth < row.depth) {
+                    self.tree_move_to(p, &rows, cx);
+                }
+            }
+            // 已经在根上：树的根往上一层，光标停在新的根
+            TreeKey::Left => {
+                if self.tree_root.as_ref().and_then(|r| r.parent()).is_some() {
+                    self.tree_up(cx);
+                    self.tree_reveal = false;
+                    self.tree_cursor = self.tree_root.clone();
+                    self.tree_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+            }
+        }
+    }
+
+    /// 树里按回车 / 空格：打开光标所在的文件夹；回车顺便把焦点交回网格
+    fn tree_open(&mut self, stay: bool, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let Some(row) = rows.get(self.tree_cursor_index(&rows)) else { return };
+        let p = row.path.clone();
+        self.tree_cursor = Some(p.clone());
+        self.open_tree_dir(p, cx);
+        if !stay {
+            self.tree_focus = false;
+        }
+        cx.notify();
+    }
+
     /// 当前列表里第 `i` 个文件是第几个视频
     fn video_pos(&self, i: usize) -> Option<usize> {
         (self.entries.get(i)?.kind == Kind::Video).then(|| self.entries[..i].iter().filter(|e| e.kind == Kind::Video).count())
@@ -524,6 +670,7 @@ impl Viewer {
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Grid {
             self.show_tree = !self.show_tree;
+            self.tree_focus &= self.show_tree;
             self.save_prefs();
             if self.show_tree {
                 self.tree_reveal = true;
@@ -1206,6 +1353,9 @@ impl Viewer {
             self.prev_img = None;
         }
         self.mode = mode;
+        if mode != Mode::Grid {
+            self.tree_focus = false;
+        }
         self.reset_view();
         match mode {
             Mode::Single => {
@@ -1332,13 +1482,18 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Shift + 方向键：把选择扩展到相邻的文件
+    /// Shift + 方向键 / PageUp / PageDown：把选择扩展到相邻的文件
     fn extend(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.extend_to(self.selected as isize + delta, cx);
+    }
+
+    /// 把选择扩展到第 `i` 个（超出范围就到头）
+    fn extend_to(&mut self, i: isize, cx: &mut Context<Self>) {
         let n = self.entries.len() as isize;
-        if n == 0 || self.mode != Mode::Grid {
+        if n == 0 || self.mode != Mode::Grid || self.tree_focus {
             return;
         }
-        let i = (self.selected as isize + delta).clamp(0, n - 1) as usize;
+        let i = i.clamp(0, n - 1) as usize;
         self.mark_range_to(i);
         self.select(i, cx);
         cx.notify();
@@ -1715,39 +1870,94 @@ impl Viewer {
     // ------------------------------------------------------------------ 动作
 
     fn on_prev(&mut self, _: &Prev, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(TreeKey::Left, cx);
+        }
         self.step(-1, cx);
     }
     fn on_next(&mut self, _: &Next, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(TreeKey::Right, cx);
+        }
         self.step(1, cx);
+    }
+    /// 网格一屏有几行
+    fn grid_page_rows(&self) -> usize {
+        let row_h = self.cell + 4. * theme::scale() + z(LABEL_H - 4.) + GAP;
+        (f32::from(self.stage.height) / row_h).floor().max(1.) as usize
+    }
+    /// PageUp / PageDown：网格里翻一屏；文件夹树里光标跳一屏
+    fn page(&mut self, dir: isize, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(if dir < 0 { TreeKey::PageUp } else { TreeKey::PageDown }, cx);
+        }
+        if self.mode == Mode::Grid {
+            self.step(dir * (self.grid_page_rows() * self.cols.max(1)) as isize, cx);
+        }
+    }
+    /// ⇧ + 方向键：放大后平移画面（往哪个方向按就往哪边看）
+    fn pan_by(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        if self.mode != Mode::Single || self.zoom.is_none() {
+            return;
+        }
+        let step = point(self.stage.width * (dx * PAN_FRACTION), self.stage.height * (dy * PAN_FRACTION));
+        self.pan = self.pan - step;
+        self.clamp_pan();
+        cx.notify();
     }
     /// 网格里上下移动一整行；单张视图里就是上一个 / 下一个
     fn row_step(&self) -> isize {
         if self.mode == Mode::Grid { self.cols as isize } else { 1 }
     }
     fn on_up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(TreeKey::Up, cx);
+        }
         self.step(-self.row_step(), cx);
     }
     fn on_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(TreeKey::Down, cx);
+        }
         self.step(self.row_step(), cx);
     }
     /// Home / End；看视频时是第一个 / 最后一个视频
     fn on_first(&mut self, _: &First, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(TreeKey::First, cx);
+        }
         let video = self.mode == Mode::Single && self.current_is_video();
         let i = if video { self.entries.iter().position(|e| e.kind == Kind::Video) } else { Some(0) };
         self.select(i.unwrap_or(0), cx);
     }
     fn on_last(&mut self, _: &Last, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_key(TreeKey::Last, cx);
+        }
         let video = self.mode == Mode::Single && self.current_is_video();
         let last = self.entries.len().saturating_sub(1);
         let i = if video { self.entries.iter().rposition(|e| e.kind == Kind::Video) } else { Some(last) };
         self.select(i.unwrap_or(last), cx);
     }
     fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_focus {
+            return self.tree_open(false, cx);
+        }
         if !self.entries.is_empty() {
             self.set_mode(Mode::Single, cx);
         }
     }
     fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_help {
+            self.show_help = false;
+            cx.notify();
+            return;
+        }
+        if self.tree_focus {
+            self.tree_focus = false;
+            cx.notify();
+            return;
+        }
         // 全屏时 Esc 先退出全屏
         if window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -1857,6 +2067,7 @@ impl Viewer {
             self.cols = cols;
         }
         let cell = (width - 2. * PAD - GAP * (cols - 1) as f32) / cols as f32;
+        self.cell = cell;
         let rows = self.entries.len().div_ceil(cols);
         uniform_list(
             "grid",
@@ -1964,7 +2175,12 @@ impl Viewer {
                     .overflow_hidden()
                     .bg(if marked { theme::selected() } else { theme::card() })
                     .border_2()
-                    .border_color(if selected { theme::accent() } else { gpui::transparent_black() })
+                    // 键盘焦点在文件夹树上时，网格的选中框变淡
+                    .border_color(match (selected, self.tree_focus) {
+                        (false, _) => gpui::transparent_black(),
+                        (true, false) => theme::accent(),
+                        (true, true) => theme::faint(),
+                    })
                     .p(px(4.))
                     .flex()
                     .items_center()
@@ -2004,6 +2220,7 @@ impl Viewer {
             )
             .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                 window.focus(&v.focus);
+                v.tree_focus = false;
                 v.click_tile(i, ev.modifiers(), ev.click_count(), cx);
             }))
     }
@@ -2099,7 +2316,7 @@ impl Viewer {
             .text_xs()
             .border_b_1()
             .border_color(theme::border())
-            .child(div().text_color(theme::text()).child("文件夹"))
+            .child(div().text_color(if self.tree_focus { theme::accent() } else { theme::text() }).child("文件夹"))
             .child(div().flex_1())
             .when(can_up, |d| {
                 d.child(
@@ -2126,10 +2343,11 @@ impl Viewer {
                     .on_click(cx.listener(|v, _, _, cx| v.toggle_sidebar(cx))),
             );
         let count = rows.len();
+        let cursor = self.tree_focus.then(|| self.tree_cursor_index(&rows));
         let list = uniform_list(
             "tree",
             count,
-            cx.processor(move |v, range: Range<usize>, _, cx| range.map(|i| v.tree_row(&rows[i], i, cx)).collect::<Vec<_>>()),
+            cx.processor(move |v, range: Range<usize>, _, cx| range.map(|i| v.tree_row(&rows[i], i, cursor == Some(i), cx)).collect::<Vec<_>>()),
         )
         .track_scroll(self.tree_scroll.clone())
         .flex_1()
@@ -2148,15 +2366,10 @@ impl Viewer {
             .child(list)
     }
 
-    fn tree_row(&self, row: &TreeRow, i: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn tree_row(&self, row: &TreeRow, i: usize, cursor: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let current = Some(&row.path) == self.dir.as_ref();
-        let node = self.tree.get(&row.path);
-        let expanded = node.is_some_and(|n| n.expanded);
-        // 读过了以读到的为准，没读过看父文件夹读的时候的判断
-        let has_sub = match node.and_then(|n| n.children.as_ref()) {
-            Some(k) => !k.is_empty(),
-            None => row.has_sub,
-        };
+        let expanded = self.tree.get(&row.path).is_some_and(|n| n.expanded);
+        let has_sub = self.row_has_sub(row);
         let arrow_path = row.path.clone();
         let open_path = row.path.clone();
         div()
@@ -2173,6 +2386,8 @@ impl Viewer {
             .overflow_hidden()
             .when(current, |d| d.bg(theme::selected()).text_color(theme::text()))
             .when(!current, |d| d.text_color(theme::muted()).hover(|s| s.bg(theme::hover()).text_color(theme::text())))
+            // 键盘光标（焦点在树上时）：强调色描边
+            .when(cursor, |d| d.border_1().rounded(px(4.)).border_color(theme::accent()).text_color(theme::text()))
             .child(
                 // 三角：只管展开 / 收起，不打开文件夹
                 div()
@@ -2195,6 +2410,8 @@ impl Viewer {
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(row.name.clone()))
             .on_click(cx.listener(move |v, ev: &ClickEvent, window, cx| {
                 window.focus(&v.focus);
+                // 用鼠标点：光标跟过来，键盘仍然留在网格
+                v.tree_cursor = Some(open_path.clone());
                 v.open_tree_dir(open_path.clone(), cx);
                 // 双击顺便展开 / 收起
                 if ev.click_count() >= 2 {
@@ -2344,6 +2561,33 @@ impl Viewer {
             }))
     }
 
+    /// 快捷键面板：盖在整个窗口上，点空白处关闭
+    fn help_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let place = match self.mode {
+            Mode::Grid if self.tree_focus => help::Place::Tree,
+            Mode::Grid => help::Place::Grid,
+            Mode::Single if self.current_is_video() => help::Place::Video,
+            Mode::Single => help::Place::Single,
+        };
+        div()
+            .id("help")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.45))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    v.show_help = false;
+                    cx.notify();
+                }),
+            )
+            .child(help::card(place).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+    }
+
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
@@ -2409,6 +2653,8 @@ impl Render for Viewer {
         self.narrow = narrow;
         let side_docked = video_mode && self.show_sidebar && !fs && !narrow;
         let tree_docked = self.mode == Mode::Grid && self.dir.is_some() && self.show_tree && !narrow;
+        // 树没显示出来（窗口变窄等）就不能再接键盘
+        self.tree_focus &= tree_docked;
         let side_peek = video_mode && fs && self.peek;
         self.side_state = match () {
             _ if side_docked => "列表",
@@ -2496,6 +2742,8 @@ impl Render for Viewer {
             // 在搜索框里打字时，网格的单键快捷键（I、F、空格、方向键…）不能生效
             .key_context(match self.mode {
                 _ if searching => "Searching",
+                _ if self.show_help => "Help",
+                Mode::Grid if self.tree_focus => "Tree",
                 Mode::Grid => "Grid",
                 Mode::Single if self.current_is_video() => "Video",
                 Mode::Single => "Single",
@@ -2531,6 +2779,22 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &CopyFiles, _, cx| v.copy_selected(cx)))
             .on_action(cx.listener(|v, _: &ToggleSidebar, _, cx| v.toggle_sidebar(cx)))
             .on_action(cx.listener(|v, _: &OpenParent, _, cx| v.open_parent(cx)))
+            .on_action(cx.listener(|v, _: &SwitchFocus, _, cx| v.switch_focus(cx)))
+            .on_action(cx.listener(|v, _: &TreeOpenStay, _, cx| v.tree_open(true, cx)))
+            .on_action(cx.listener(|v, _: &ToggleHelp, _, cx| {
+                v.show_help = !v.show_help;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &PageUp, _, cx| v.page(-1, cx)))
+            .on_action(cx.listener(|v, _: &PageDown, _, cx| v.page(1, cx)))
+            .on_action(cx.listener(|v, _: &ExtendFirst, _, cx| v.extend_to(0, cx)))
+            .on_action(cx.listener(|v, _: &ExtendLast, _, cx| v.extend_to(isize::MAX, cx)))
+            .on_action(cx.listener(|v, _: &ExtendPageUp, _, cx| v.extend(-((v.grid_page_rows() * v.cols.max(1)) as isize), cx)))
+            .on_action(cx.listener(|v, _: &ExtendPageDown, _, cx| v.extend((v.grid_page_rows() * v.cols.max(1)) as isize, cx)))
+            .on_action(cx.listener(|v, _: &PanLeft, _, cx| v.pan_by(-1., 0., cx)))
+            .on_action(cx.listener(|v, _: &PanRight, _, cx| v.pan_by(1., 0., cx)))
+            .on_action(cx.listener(|v, _: &PanUp, _, cx| v.pan_by(0., -1., cx)))
+            .on_action(cx.listener(|v, _: &PanDown, _, cx| v.pan_by(0., 1., cx)))
             // 全屏看视频时，鼠标碰到左边缘滑出视频列表，离开列表后收回
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
                 if !v.fullscreen || v.mode != Mode::Single || !v.current_is_video() {
@@ -2581,5 +2845,6 @@ impl Render for Viewer {
                     .when(side_peek, |d| d.child(self.video_list(true, cx))),
             )
             .children(self.notice_view())
+            .when(self.show_help, |d| d.child(self.help_view(cx)))
     }
 }
