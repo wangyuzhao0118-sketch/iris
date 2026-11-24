@@ -47,7 +47,7 @@ impl Page {
 struct Open(Option<WindowHandle<Settings>>);
 impl Global for Open {}
 
-const W: f32 = 660.;
+const W: f32 = 720.;
 const H: f32 = 640.;
 const NAV_W: f32 = 168.;
 /// 窗口顶部留给红绿灯的高度
@@ -204,11 +204,9 @@ impl Settings {
 
     fn look_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let look = theme::look();
-        let themes = div().flex().gap_3().children(Mode::ALL.iter().map(|&m| {
+        let themes = div().flex().flex_wrap().gap_3().children(Mode::ALL.iter().map(|&m| {
             let active = look.mode == m;
             let preview = match m {
-                Mode::Dark => mini(&theme::DARK).rounded(px(8.)).into_any_element(),
-                Mode::Light => mini(&theme::LIGHT).rounded(px(8.)).into_any_element(),
                 // 左半深色、右半浅色
                 Mode::System => div()
                     .size_full()
@@ -216,6 +214,7 @@ impl Settings {
                     .child(div().absolute().left_0().top_0().bottom_0().w_1_2().overflow_hidden().child(div().w(px(CARD_W)).h_full().child(mini(&theme::DARK).rounded(px(8.)))))
                     .child(div().absolute().right_0().top_0().bottom_0().w_1_2().overflow_hidden().child(div().absolute().right_0().w(px(CARD_W)).h_full().child(mini(&theme::LIGHT).rounded(px(8.)))))
                     .into_any_element(),
+                _ => mini(m.palette()).rounded(px(8.)).into_any_element(),
             };
             choice(("mode", m as usize), m.label(), active, preview, px(CARD_W), px(CARD_H), px(8.))
                 .on_click(cx.listener(move |_, _, _, cx| apply(cx, |l| l.mode = m)))
@@ -230,7 +229,7 @@ impl Settings {
             .child(section("主题", Some(if look.mode == Mode::System {
                 if theme::system_dark() { "系统现在是深色，切换系统外观时会跟着变。" } else { "系统现在是浅色，切换系统外观时会跟着变。" }
             } else {
-                "配色和 Lithium 是同一套。"
+                "深色、浅色和 Lithium 是同一套；跟随系统时在这两套之间切换。"
             }), themes))
             .child(section("看图背景", Some("单张看图、在窗口里播放视频时画面后面的颜色。全屏播放视频总是黑色。"), stages))
             .child(reset("reset-look", cx, |l| {
@@ -337,8 +336,8 @@ impl Settings {
     }
 }
 
-const CARD_W: f32 = 132.;
-const CARD_H: f32 = 84.;
+const CARD_W: f32 = 104.;
+const CARD_H: f32 = 68.;
 
 /// 主题预览小图：顶栏、三个格子（第一个选中）、两行文字
 fn mini(p: &Palette) -> Div {
@@ -350,29 +349,28 @@ fn mini(p: &Palette) -> Div {
         .flex_col()
         .child(
             div()
-                .h(px(16.))
+                .h(px(14.))
                 .rounded_t(px(7.))
-                .px(px(7.))
+                .px(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(3.))
                 .bg(c(p.bar))
-                .children([0xe5675f_u32, 0xe3b55b, 0x7cc48a].map(|col| div().size(px(5.)).rounded_full().bg(c(col))))
-                .child(div().ml(px(6.)).child(line(30., p.muted))),
+                .children([0xe5675f_u32, 0xe3b55b, 0x7cc48a].map(|col| div().size(px(4.)).rounded_full().bg(c(col))))
+                .child(div().ml(px(5.)).child(line(24., p.muted))),
         )
         .child(
-            div().flex_1().p(px(7.)).flex().flex_col().gap(px(5.)).child(
-                div().flex().gap(px(5.)).children((0..3).map(|i| {
+            div().flex_1().p(px(6.)).flex().flex_col().gap(px(5.)).child(
+                div().flex_1().flex().gap(px(4.)).children((0..3).map(|i| {
                     div()
                         .flex_1()
-                        .h(px(28.))
                         .rounded(px(3.))
                         .bg(c(p.card))
                         .border_1()
                         .border_color(if i == 0 { c(p.accent) } else { c(p.border) })
                 })),
             )
-            .child(div().flex().gap(px(5.)).child(line(36., p.text)).child(line(22., p.faint))),
+            .child(div().flex().gap(px(4.)).child(line(30., p.text)).child(line(18., p.faint))),
         )
 }
 

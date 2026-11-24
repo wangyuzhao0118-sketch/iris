@@ -1,6 +1,6 @@
 //! 外观：配色主题、看图背景、界面字体、字号。
 //!
-//! 配色和 prj22（Lithium）是同一套暖色深浅主题。所有颜色、字体、缩放都从这里读，
+//! 深色、浅色两套和 prj22（Lithium）一致，另有纸张、雾蓝、石墨、午夜、森林几套。所有颜色、字体、缩放都从这里读，
 //! 设置窗口改了以后刷新所有窗口即可生效。
 use std::cell::{Cell, RefCell};
 
@@ -54,6 +54,86 @@ pub const LIGHT: Palette = Palette {
     bad: 0xcf4339,
 };
 
+/// 纸张：泛黄的米色，像旧书页，看久了不刺眼
+pub const PAPER: Palette = Palette {
+    bg: 0xf4ecd8,
+    stage: 0xe7ddc5,
+    bar: 0xece2cb,
+    card: 0xfbf6ea,
+    border: 0xd9ccb0,
+    hover: 0xe8dcc2,
+    selected: 0xdfd1b3,
+    text: 0x3b2f22,
+    muted: 0x6e5f4b,
+    faint: 0x9a8a72,
+    accent: 0xa0522d,
+    bad: 0xb83a2e,
+};
+
+/// 雾蓝：偏冷的浅灰白，蓝色强调
+pub const MIST: Palette = Palette {
+    bg: 0xf5f7fa,
+    stage: 0xe6eaf0,
+    bar: 0xedf0f4,
+    card: 0xffffff,
+    border: 0xd8dee6,
+    hover: 0xe8ecf1,
+    selected: 0xdbe3ee,
+    text: 0x1c2330,
+    muted: 0x566173,
+    faint: 0x8792a3,
+    accent: 0x3b6fd8,
+    bad: 0xd2443c,
+};
+
+/// 石墨：不带色偏的中性深灰，看照片时颜色最不受干扰
+pub const GRAPHITE: Palette = Palette {
+    bg: 0x1f2023,
+    stage: 0x121315,
+    bar: 0x18191b,
+    card: 0x27292c,
+    border: 0x35373b,
+    hover: 0x2d2f33,
+    selected: 0x37393e,
+    text: 0xe6e7e9,
+    muted: 0x9a9ca1,
+    faint: 0x6b6d72,
+    accent: 0x5b9cf5,
+    bad: 0xf06a6a,
+};
+
+/// 午夜：深藏青，淡紫强调
+pub const MIDNIGHT: Palette = Palette {
+    bg: 0x161b27,
+    stage: 0x0c1019,
+    bar: 0x121722,
+    card: 0x1d2332,
+    border: 0x2a3245,
+    hover: 0x222a3b,
+    selected: 0x2c3549,
+    text: 0xdde3ee,
+    muted: 0x8e9ab0,
+    faint: 0x5f6a80,
+    accent: 0x9d8cff,
+    bad: 0xf07178,
+};
+
+/// 森林：墨绿，鼠尾草绿强调
+pub const FOREST: Palette = Palette {
+    bg: 0x1c2420,
+    stage: 0x111713,
+    bar: 0x18201c,
+    card: 0x232d28,
+    border: 0x303c35,
+    hover: 0x28332d,
+    selected: 0x313e37,
+    text: 0xe3ebe5,
+    muted: 0x98a89d,
+    faint: 0x66756b,
+    accent: 0x7fc48f,
+    bad: 0xe5735f,
+};
+
 /// 给几个选项枚举生成 ALL / label / id / from_id
 macro_rules! choices {
     ($t:ident { $($v:ident => $id:literal, $label:literal),+ $(,)? }) => {
@@ -68,7 +148,32 @@ macro_rules! choices {
     };
 }
 
-choices!(Mode { Dark => "dark", "深色", Light => "light", "浅色", System => "system", "跟随系统" });
+// 主题：「跟随系统」在深色和浅色之间自动切换
+choices!(Mode {
+    Dark => "dark", "深色",
+    Light => "light", "浅色",
+    System => "system", "跟随系统",
+    Paper => "paper", "纸张",
+    Mist => "mist", "雾蓝",
+    Graphite => "graphite", "石墨",
+    Midnight => "midnight", "午夜",
+    Forest => "forest", "森林",
+});
+
+impl Mode {
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Mode::Dark => &DARK,
+            Mode::Light => &LIGHT,
+            Mode::System => if system_dark() { &DARK } else { &LIGHT },
+            Mode::Paper => &PAPER,
+            Mode::Mist => &MIST,
+            Mode::Graphite => &GRAPHITE,
+            Mode::Midnight => &MIDNIGHT,
+            Mode::Forest => &FOREST,
+        }
+    }
+}
 // 看图背景：单张看图、窗口里播放视频时画面背后的颜色（全屏看视频总是黑色）
 choices!(Stage { Theme => "theme", "跟随主题", Black => "black", "纯黑", Dark => "dark", "深灰", Gray => "gray", "中性灰" });
 // 字号：整个界面按比例缩放（文字和间距一起变）
@@ -144,16 +249,8 @@ pub fn system_dark() -> bool {
     SYSTEM_DARK.with(|d| d.get())
 }
 
-pub fn is_dark() -> bool {
-    match LOOK.with(|l| l.borrow().mode) {
-        Mode::Dark => true,
-        Mode::Light => false,
-        Mode::System => system_dark(),
-    }
-}
-
 pub fn current() -> &'static Palette {
-    if is_dark() { &DARK } else { &LIGHT }
+    LOOK.with(|l| l.borrow().mode).palette()
 }
 
 /// 界面缩放倍数（字号）
@@ -197,6 +294,10 @@ pub fn bad() -> Hsla { c(current().bad) }
 mod tests {
     use super::*;
 
+    fn is_dark() -> bool {
+        std::ptr::eq(current(), &DARK) || std::ptr::eq(current(), &GRAPHITE) || std::ptr::eq(current(), &MIDNIGHT) || std::ptr::eq(current(), &FOREST)
+    }
+
     #[test]
     fn modes() {
         set_look(Look::default());
@@ -207,6 +308,10 @@ mod tests {
         set_system(WindowAppearance::Light);
         assert!(!is_dark());
         set_system(WindowAppearance::VibrantDark);
+        assert!(is_dark());
+        update(|l| l.mode = Mode::Paper);
+        assert!(!is_dark());
+        update(|l| l.mode = Mode::Forest);
         assert!(is_dark());
         update(|l| l.size = Size::Huge);
         assert_eq!(z(10.), 13.);

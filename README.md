@@ -31,7 +31,7 @@
 菜单 Iris → 设置…，或按 ⌘,。单独一个小窗口，左边分类、右边选项，改了马上在主窗口生效，自动记住（和排序方式等一起存在 `~/Library/Application Support/Iris/prefs.txt`）。
 
 - **外观**
-  - 主题：深色 / 浅色 / 跟随系统，配色和 Lithium 同一套；跟随系统时切换系统外观会跟着变。
+  - 主题：深色、浅色（和 Lithium 同一套）、跟随系统（在深色和浅色之间跟着系统切换），另有纸张（泛黄米色）、雾蓝（冷色浅灰）、石墨（中性深灰，看照片颜色最不受干扰）、午夜（深藏青）、森林（墨绿）。
   - 看图背景：跟随主题 / 纯黑 / 深灰 / 中性灰。单张看图、在窗口里播放视频时画面后面的颜色；全屏播放视频总是黑色。
 - **文字**
   - 界面字体：系统里所有字体，每个名字用它自己的字体显示；缺字时中文自动用系统字体补上。
@@ -136,7 +136,7 @@ cargo run --release -- ~/Pictures --debug-actions next,enter,zoom-actual,back
 cargo run --release -- ~/Pictures --debug-actions parent,tree-toggle:1,tree-open:2
 # 排序、筛选、多选：search:词 设置搜索，click: / cmd-click: / shift-click: 加格子序号模拟点击
 cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images,search:海边,clear,click:0,shift-click:3,cmd-click:1
-# 设置：settings:look / settings:text 打开到某一页，look:项=值 直接改外观（theme=dark|light|system，stage=theme|black|dark|gray，size=s|m|l|xl，font=字体名|system）
+# 设置：settings:look / settings:text 打开到某一页，look:项=值 直接改外观（theme=dark|light|system|paper|mist|graphite|midnight|forest，stage=theme|black|dark|gray，size=s|m|l|xl，font=字体名|system）
 cargo run --release -- ~/Pictures --debug-actions settings:text,look:theme=light,look:size=l,settings:close
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
 IRIS_SLOW_ANIM=8 IRIS_CACHE_DIR=/tmp/iris-cache cargo run --release -- ~/Pictures
@@ -167,3 +167,4 @@ IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-acti
 - [x] M9：网格左侧文件夹树（懒加载、自动展开到当前文件夹、监听子文件夹变化）、⌘↑ 上一级
 - [x] 改名 Iris（Ir），图标改成和 Lithium 一样的元素符号样式，旧数据自动迁移
 - [x] 设置窗口（⌘,）：深色 / 浅色 / 跟随系统主题、看图背景、界面字体、字号
+- [x] 主题新增纸张、雾蓝、石墨、午夜、森林五套
