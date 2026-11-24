@@ -107,7 +107,9 @@ cargo run --release -- ~/Pictures
 | 网格 | ⌘F 或 / | 搜索文件名（回车或 ↓ 回到网格，Esc 清空） |
 | 网格 | 回车 / 双击 | 打开 |
 | 网格 | L | 显示 / 收起文件夹树 |
+| 网格 | ⌘= / ⌘- | 缩略图放大 / 缩小（5 档，会记住） |
 | 任意 | ⌘↑ | 打开上一级文件夹 |
+| 任意 | ⌘[ / ⌘] | 后退 / 前进到去过的文件夹（回去时选中当时选的文件） |
 | 网格 | Home / End | 第一个 / 最后一个 |
 | 网格 | PageUp / PageDown | 翻一屏 |
 | 网格 | ⇧Home / ⇧End / ⇧PageUp / ⇧PageDown | 选择一直扩展到开头 / 结尾 / 一屏 |
@@ -128,6 +130,9 @@ cargo run --release -- ~/Pictures
 | 视频 | 双击画面 / F | 全屏 |
 | 视频 | L | 显示 / 收起视频列表 |
 | 视频 | ← → | 快退 / 快进 5 秒 |
+| 视频 | ⇧← / ⇧→ | 快退 / 快进 30 秒 |
+| 视频 | , / . | 上一帧 / 下一帧（正在播放会先暂停） |
+| 视频 | 1 ~ 9 / 0 | 跳到片长的 10% ~ 90% / 回到开头 |
 | 视频 | ↑ ↓ / PageUp PageDown | 上一个 / 下一个视频（跳过图片） |
 | 视频 | [ / ] | 减速 / 加速（0.5× ~ 3×） |
 | 视频 | M | 静音 |
@@ -140,6 +145,7 @@ cargo run --release -- ~/Pictures
 | 任意 | ⌘Z | 撤销移到废纸篓（放回原处） |
 | 任意 | ⌘R | 在 Finder 中显示 |
 | 任意 | ⌘C | 拷贝文件，可粘贴到 Finder 或聊天窗口 |
+| 任意 | ⌥1 / ⌥2 / ⌥3 | 显示全部 / 只看图片 / 只看视频 |
 | 任意 | ⌘1 / ⌘2 / ⌘3 / ⌘4 | 按名称 / 拍摄时间 / 修改时间 / 大小排序（再按一次反过来） |
 | 任意 | ⌘O | 打开文件或文件夹 |
 | 任意 | F / ⌃⌘F | 全屏 |
@@ -168,6 +174,9 @@ cargo run --release -- ~/Pictures --debug-actions sort-taken,reverse,show-images
 cargo run --release -- ~/Pictures --debug-actions settings:text,look:theme=light,look:size=l,settings:close
 # 键盘：tab 切到文件夹树，space-tree 在树里打开不离开，help 快捷键面板，page-up/down、extend-first/last、pan-left/right/up/down
 cargo run --release -- ~/Pictures --debug-actions tab,down,next,enter,help,back,page-down
+# 第二批键盘：jump-0/1/5/9 跳到开头 / 10% / 50% / 90%，step-back/forward 逐帧，seek-back-long/forward-long 跳 30 秒，
+# thumb-bigger/smaller 缩略图大小，go-back/forward 文件夹后退 / 前进
+cargo run --release -- a.mp4 --debug-actions wait,jump-5,step-forward,step-back,seek-forward-long
 # 视频：interp 开关插帧，状态里的「插帧=」显示每秒原帧数、插出的帧数、迟到的帧数和插一帧的耗时
 cargo run --release -- a.mp4 --debug-actions wait,wait,interp,wait,speed-up,speed-up
 # 动画放慢 8 倍，方便看中间帧；缩略图缓存换到别的目录
@@ -203,3 +212,4 @@ IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-acti
 - [x] 键盘操作：文件夹树（Tab 切换焦点）、? 快捷键面板、网格翻页、放大后 ⇧ + 方向键平移
 - [x] 视频插帧（VideoToolbox）：1080p 及以下、30 帧左右的视频补成 2 倍帧率，C 键开关
 - [x] 4K 插帧（VideoToolbox 光流 + MetalFX）：25 帧及以下的 4K 视频也能补成 2 倍帧率
+- [x] 第二批键盘操作：视频数字键跳转、逐帧、⇧← → 跳 30 秒，⌥1/2/3 筛选，⌘= / ⌘- 缩略图大小，⌘[ / ⌘] 文件夹后退前进

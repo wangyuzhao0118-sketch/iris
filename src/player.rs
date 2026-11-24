@@ -288,6 +288,13 @@ impl Native {
         }
     }
 
+    /// 前后走 `n` 帧（负数往回）。会先停下播放
+    fn step(&self, n: isize) {
+        unsafe {
+            let _: () = msg_send![self.item, stepByCount: n];
+        }
+    }
+
     fn current(&self) -> f64 {
         unsafe {
             let t: CMTime = msg_send![self.player, currentTime];
@@ -607,7 +614,7 @@ impl VideoView {
         match &self.native {
             None => format!("关闭 error={:?}", self.error),
             Some(n) => format!(
-                "播放={} 位置={:.1} 速度={} 超分={} 插帧={} 有画面={} 封面={} 控制栏={} 提示={:?} error={:?}",
+                "播放={} 位置={:.3} 速度={} 超分={} 插帧={} 有画面={} 封面={} 控制栏={} 提示={:?} error={:?}",
                 self.playing,
                 n.current(),
                 self.speed,
@@ -905,6 +912,27 @@ impl VideoView {
     pub fn skip(&mut self, delta: f64, cx: &mut Context<Self>) {
         let p = self.native.as_ref().map(|n| n.current()).unwrap_or(self.pos);
         self.seek_to(p + delta, cx);
+    }
+
+    /// 跳到片长的 `frac`（0 是开头，0.5 是正中间）
+    pub fn seek_fraction(&mut self, frac: f64, cx: &mut Context<Self>) {
+        let Some(d) = self.dur.or_else(|| self.native.as_ref().and_then(|n| n.duration())) else { return };
+        self.seek_to(frac * d, cx);
+    }
+
+    /// 逐帧：`n` 为 1 下一帧、-1 上一帧。正在播放就先暂停
+    pub fn step_frame(&mut self, n: isize, cx: &mut Context<Self>) {
+        let Some(nat) = &self.native else { return };
+        if self.playing {
+            nat.pause();
+            self.playing = false;
+            self.save_position();
+        }
+        if let Some(nat) = &self.native {
+            nat.step(n);
+        }
+        self.pending_seek = None;
+        cx.notify();
     }
 
     fn seek_at(&mut self, x: Pixels, cx: &mut Context<Self>) {

@@ -38,17 +38,22 @@ actions!(
         SortTaken, SortModified, SortSize, ReverseSort, ShowAll, ShowImages, ShowVideos, Find, SelectAll, ClearSelection, ExtendPrev,
         ExtendNext, ExtendUp, ExtendDown, CopyFiles, ToggleSidebar, OpenParent, PlayPause, SeekBack, SeekForward, ToggleMute, SpeedUp, SpeedDown, Trash, UndoTrash,
         Reveal, ToggleInfo, ToggleSuperRes, ToggleInterp, SwitchFocus, TreeOpenStay, ToggleHelp, PageUp, PageDown, ExtendFirst, ExtendLast,
-        ExtendPageUp, ExtendPageDown, PanLeft, PanRight, PanUp, PanDown
+        ExtendPageUp, ExtendPageDown, PanLeft, PanRight, PanUp, PanDown, SeekBackLong, SeekForwardLong, StepBack, StepForward,
+        Jump0, Jump1, Jump2, Jump3, Jump4, Jump5, Jump6, Jump7, Jump8, Jump9, ThumbBigger, ThumbSmaller, GoBack, GoForward
     ]
 );
 
-/// 视频快退 / 快进的秒数
+/// 视频快退 / 快进的秒数（按住 ⇧ 是长跳）
 const SEEK_STEP: f64 = 5.0;
+const SEEK_LONG: f64 = 30.0;
+/// 前进 / 后退记录最多记多少个文件夹
+const HISTORY_MAX: usize = 100;
 
 /// 顶栏高度
 pub const BAR_H: f32 = 40.;
-/// 网格：格子最小边长、间距、边距、文件名高度
-const MIN_CELL: f32 = 168.;
+/// 网格：格子最小边长（⌘= / ⌘- 在这几档之间切换，默认 168）、间距、边距、文件名高度
+pub const CELL_SIZES: &[u32] = &[112, 136, 168, 208, 256];
+pub const DEFAULT_CELL: u32 = 168;
 const GAP: f32 = 10.;
 const PAD: f32 = 16.;
 const LABEL_H: f32 = 24.;
@@ -266,6 +271,15 @@ pub struct Viewer {
     sr_on: bool,
     /// 视频插帧开关（C 键），记在设置里
     interp_on: bool,
+    /// 网格格子的最小边长（`CELL_SIZES` 里的一档）
+    min_cell: u32,
+    /// ⌘[ / ⌘]：去过的文件夹，连同当时选中的文件
+    back: Vec<(PathBuf, Option<PathBuf>)>,
+    forward: Vec<(PathBuf, Option<PathBuf>)>,
+    /// 下一次 `open_path` 是后退 / 前进引起的，不记进历史
+    nav_quiet: bool,
+    /// 后退 / 前进打开文件夹后要选中的文件（留在网格，不进看图）
+    nav_select: Option<PathBuf>,
     /// 图片超分：当前显示的结果、想要的请求、正在等待 / 计算的任务
     sharp: Option<Sharp>,
     sharp_want: Option<SharpKey>,
@@ -330,7 +344,12 @@ impl Viewer {
             tree_focus: false,
             tree_cursor: None,
             show_help: false,
-            cell: MIN_CELL,
+            cell: p.cell as f32,
+            min_cell: p.cell,
+            back: Vec::new(),
+            forward: Vec::new(),
+            nav_quiet: false,
+            nav_select: None,
             side_state: "无",
             error: None,
             mode: Mode::Grid,
@@ -403,9 +422,14 @@ impl Viewer {
             rows.get(self.tree_cursor_index(&rows)).map(|r| r.name.clone()).unwrap_or_default()
         });
         format!(
-            "renders={} mode={:?} 全屏={} 侧栏={} 树焦点={cursor:?} 面板={} pan={:?} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
+            "renders={} mode={:?} dir={:?} 后退={} 前进={} 格子={}/{} 全屏={} 侧栏={} 树焦点={cursor:?} 面板={} pan={:?} tree={tree:?} n={}/{} sort={}{} show={} q={:?} order={order:?} marked={}{:?} selected={} {name} zoom={:?} sharp={sharp} thumbs={ready} video={}",
             self.renders,
             self.mode,
+            self.dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            self.back.len(),
+            self.forward.len(),
+            self.min_cell,
+            self.cols,
             self.fullscreen,
             self.side_state,
             self.show_help,
@@ -422,6 +446,11 @@ impl Viewer {
             self.zoom,
             v.debug_state()
         )
+    }
+
+    /// 视频数字键：0 回到开头，1~9 跳到 10%~90%
+    fn jump(&mut self, n: u8, cx: &mut Context<Self>) {
+        self.video.update(cx, |p, cx| p.seek_fraction(n as f64 / 10., cx));
     }
 
     fn current_is_video(&self) -> bool {
@@ -546,6 +575,53 @@ impl Viewer {
             self.set_mode(Mode::Grid, cx);
         }
         self.open_path(&parent, cx);
+    }
+
+    /// ⌘[ / ⌘]：回到上一个 / 下一个去过的文件夹（已经不存在的跳过），选中当时选的文件
+    fn go_history(&mut self, back: bool, cx: &mut Context<Self>) {
+        let here = self.dir.clone().map(|d| (d, self.entries.get(self.selected).map(|e| e.path.clone())));
+        let (from, to) = if back { (&mut self.back, &mut self.forward) } else { (&mut self.forward, &mut self.back) };
+        let target = loop {
+            match from.pop() {
+                Some((d, sel)) if d.is_dir() => break Some((d, sel)),
+                Some(_) => continue,
+                None => break None,
+            }
+        };
+        let Some((dir, sel)) = target else {
+            self.show_notice(if back { "没有可以后退的文件夹" } else { "没有可以前进的文件夹" }, cx);
+            return;
+        };
+        if let Some(h) = here {
+            to.push(h);
+        }
+        if self.mode != Mode::Grid {
+            self.set_mode(Mode::Grid, cx);
+        }
+        self.nav_quiet = true;
+        self.nav_select = sel;
+        self.open_path(&dir, cx);
+    }
+
+    /// 网格按宽度能放几列
+    fn grid_cols(&self) -> usize {
+        let width = f32::from(self.stage.width);
+        (((width - 2. * PAD + GAP) / (self.min_cell as f32 + GAP)).floor() as usize).max(1)
+    }
+
+    /// ⌘= / ⌘-：缩略图换大一档 / 小一档，选中的那个留在视野里
+    fn resize_thumbs(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let i = CELL_SIZES.iter().position(|c| *c >= self.min_cell).unwrap_or(2);
+        let j = (i as i32 + dir).clamp(0, CELL_SIZES.len() as i32 - 1) as usize;
+        if j == i && CELL_SIZES[i] == self.min_cell {
+            self.show_notice(if dir > 0 { "缩略图已经最大" } else { "缩略图已经最小" }, cx);
+            return;
+        }
+        self.min_cell = CELL_SIZES[j];
+        self.cols = self.grid_cols();
+        self.grid_scroll.scroll_to_item(self.selected / self.cols.max(1), ScrollStrategy::Center);
+        self.save_prefs();
+        self.show_notice(format!("缩略图大小 {} / {}", j + 1, CELL_SIZES.len()), cx);
     }
 
     // ------------------------------------------------------------------ 文件夹树：键盘
@@ -707,6 +783,18 @@ impl Viewer {
             cx.notify();
             return;
         };
+        let quiet = std::mem::take(&mut self.nav_quiet);
+        let keep = self.nav_select.take();
+        if let Some(old) = self.dir.clone().filter(|o| *o != dir) {
+            if !quiet {
+                let sel = self.entries.get(self.selected).map(|e| e.path.clone());
+                self.back.push((old, sel));
+                if self.back.len() > HISTORY_MAX {
+                    self.back.remove(0);
+                }
+                self.forward.clear();
+            }
+        }
         self.clear_images(cx);
         self.generation += 1;
         let generation = self.generation;
@@ -751,7 +839,7 @@ impl Viewer {
                             }
                         }
                         v.selected = 0;
-                        v.apply_entries(entries, file.clone(), cx);
+                        v.apply_entries(entries, file.clone().or(keep), cx);
                         if file.is_some() && v.entries.get(v.selected).map(|e| &e.path) == file.as_ref() {
                             v.set_mode(Mode::Single, cx);
                         }
@@ -844,6 +932,7 @@ impl Viewer {
             tree: self.show_tree,
             look: theme::look(),
             interp: self.interp_on,
+            cell: self.min_cell,
         });
     }
 
@@ -2085,7 +2174,7 @@ impl Viewer {
 
     fn grid(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(self.stage.width);
-        let cols = (((width - 2. * PAD + GAP) / (MIN_CELL + GAP)).floor() as usize).max(1);
+        let cols = self.grid_cols();
         if cols != self.cols {
             self.cols = cols;
         }
@@ -2774,6 +2863,24 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &PlayPause, _, cx| v.video.update(cx, |p, cx| p.toggle(cx))))
             .on_action(cx.listener(|v, _: &SeekBack, _, cx| v.video.update(cx, |p, cx| p.skip(-SEEK_STEP, cx))))
             .on_action(cx.listener(|v, _: &SeekForward, _, cx| v.video.update(cx, |p, cx| p.skip(SEEK_STEP, cx))))
+            .on_action(cx.listener(|v, _: &SeekBackLong, _, cx| v.video.update(cx, |p, cx| p.skip(-SEEK_LONG, cx))))
+            .on_action(cx.listener(|v, _: &SeekForwardLong, _, cx| v.video.update(cx, |p, cx| p.skip(SEEK_LONG, cx))))
+            .on_action(cx.listener(|v, _: &StepBack, _, cx| v.video.update(cx, |p, cx| p.step_frame(-1, cx))))
+            .on_action(cx.listener(|v, _: &StepForward, _, cx| v.video.update(cx, |p, cx| p.step_frame(1, cx))))
+            .on_action(cx.listener(|v, _: &Jump0, _, cx| v.jump(0, cx)))
+            .on_action(cx.listener(|v, _: &Jump1, _, cx| v.jump(1, cx)))
+            .on_action(cx.listener(|v, _: &Jump2, _, cx| v.jump(2, cx)))
+            .on_action(cx.listener(|v, _: &Jump3, _, cx| v.jump(3, cx)))
+            .on_action(cx.listener(|v, _: &Jump4, _, cx| v.jump(4, cx)))
+            .on_action(cx.listener(|v, _: &Jump5, _, cx| v.jump(5, cx)))
+            .on_action(cx.listener(|v, _: &Jump6, _, cx| v.jump(6, cx)))
+            .on_action(cx.listener(|v, _: &Jump7, _, cx| v.jump(7, cx)))
+            .on_action(cx.listener(|v, _: &Jump8, _, cx| v.jump(8, cx)))
+            .on_action(cx.listener(|v, _: &Jump9, _, cx| v.jump(9, cx)))
+            .on_action(cx.listener(|v, _: &ThumbBigger, _, cx| v.resize_thumbs(1, cx)))
+            .on_action(cx.listener(|v, _: &ThumbSmaller, _, cx| v.resize_thumbs(-1, cx)))
+            .on_action(cx.listener(|v, _: &GoBack, _, cx| v.go_history(true, cx)))
+            .on_action(cx.listener(|v, _: &GoForward, _, cx| v.go_history(false, cx)))
             .on_action(cx.listener(|v, _: &ToggleMute, _, cx| v.video.update(cx, |p, cx| p.toggle_mute(cx))))
             .on_action(cx.listener(|v, _: &SpeedUp, _, cx| v.video.update(cx, |p, cx| p.change_speed(1, cx))))
             .on_action(cx.listener(|v, _: &SpeedDown, _, cx| v.video.update(cx, |p, cx| p.change_speed(-1, cx))))
