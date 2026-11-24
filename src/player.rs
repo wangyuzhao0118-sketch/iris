@@ -21,7 +21,7 @@ use image::Frame;
 use objc::runtime::{BOOL, NO, Object, YES};
 use objc::{class, msg_send, sel, sel_impl};
 
-use crate::interp::{self, Interp, Out};
+use crate::interp::{self, Engine, Interp, Out};
 use crate::superres::{self, SuperRes};
 use crate::theme::{self, z};
 use crate::{imageio, resume};
@@ -622,7 +622,8 @@ impl VideoView {
                     (false, _, _) => "关".into(),
                     (true, _, Some(why)) => format!("开(不插:{why})"),
                     (true, _, None) => format!(
-                        "开 片源={:.0}帧 每秒原帧={} 插出={} 迟到={} 耗时={:.1}ms 队列={}",
+                        "开 {} 片源={:.0}帧 每秒原帧={} 插出={} 迟到={} 耗时={:.1}ms 队列={}",
+                        self.interp_engine_at(self.speed).map(|e| e.label()).unwrap_or("?"),
                         n.fps,
                         self.rate.last.0,
                         self.rate.last.1,
@@ -782,22 +783,21 @@ impl VideoView {
         Some(if self.interp_active() { INTERP_POLL } else { POLL })
     }
 
+    /// 当前视频在当前速度下用哪种做法插帧（1080p 及以下 VideoToolbox，4K MetalFX）；不插时给出原因
+    fn interp_engine_at(&self, speed: f32) -> Result<Engine, String> {
+        if let Some(Err(e)) = &self.interp {
+            return Err(e.clone());
+        }
+        let fps = self.native.as_ref().map(|n| n.fps).unwrap_or(0.0);
+        // 还没拿到第一帧时尺寸未知，只按帧率判断；取帧时会再按实际尺寸判断一次
+        let (w, h) = self.raw.as_ref().map(|r| (r.get_width(), r.get_height())).unwrap_or((0, 0));
+        interp::choose(w, h, fps, speed)
+    }
+
     /// 插帧开着但这个视频不插的原因；None 表示可以插
     fn interp_blocked(&self) -> Option<String> {
-        if let Some(Err(e)) = &self.interp {
-            return Some(e.clone());
-        }
-        let n = self.native.as_ref()?;
-        if n.fps > interp::MAX_FPS {
-            return Some(format!("片源已经是 {:.0} 帧", n.fps));
-        }
-        if self.raw.as_ref().is_some_and(|r| (r.get_width() * r.get_height()) as u64 > interp::MAX_PIXELS) {
-            return Some("片源超过 1080p，插帧跟不上".into());
-        }
-        if n.fps * self.speed > interp::MAX_RATE {
-            return Some(format!("{}× 速度时不插帧", self.speed));
-        }
-        None
+        self.native.as_ref()?;
+        self.interp_engine_at(self.speed).err()
     }
 
     /// 现在要不要插帧：开着、正在播放、这个视频能插
@@ -819,8 +819,9 @@ impl VideoView {
     /// 不插帧时取的就是当前该显示的帧，队列里最多一帧，和以前一样。
     fn pump(&mut self) -> bool {
         let active = self.interp_active();
+        let speed = self.speed;
         let Some(n) = &self.native else { return false };
-        let now = n.now();
+        let (now, fps) = (n.now(), n.fps);
         let fetched = n.fetch(now + if active { LOOKAHEAD } else { 0.0 });
         if let Some((pts, buf)) = fetched {
             // 拿到比之前还早的帧：跳转过（或者播完从头开始），之前排着的都不要了
@@ -828,7 +829,7 @@ impl VideoView {
                 self.restart_queue();
             }
             self.fetched_pts = Some(pts);
-            if active && (buf.get_width() * buf.get_height()) as u64 <= interp::MAX_PIXELS {
+            if active && interp::choose(buf.get_width(), buf.get_height(), fps, speed).is_ok() {
                 if let Ok(ip) = self.interp.get_or_insert_with(Interp::new) {
                     ip.push(self.epoch, pts, &buf);
                 }
@@ -924,7 +925,8 @@ impl VideoView {
         if let (Some(n), true) = (&self.native, self.playing) {
             n.play(self.speed);
         }
-        let slow = self.native.as_ref().is_some_and(|n| self.interp_on && n.fps <= interp::MAX_FPS && n.fps * self.speed > interp::MAX_RATE);
+        // 正常速度能插、这个速度不能插
+        let slow = self.interp_on && self.native.is_some() && self.interp_engine_at(1.0).is_ok() && self.interp_engine_at(self.speed).is_err();
         self.notice = Some((format!("{}× 速度{}", self.speed, if slow { "（这个速度不插帧）" } else { "" }), Instant::now()));
         cx.notify();
     }
@@ -1016,12 +1018,12 @@ impl VideoView {
             return;
         }
         let fps = self.native.as_ref().map(|n| n.fps).unwrap_or(0.0);
-        let text = match (&self.interp, on, self.interp_blocked()) {
+        let text = match (&self.interp, on, self.interp_engine_at(self.speed)) {
             (Some(Err(e)), _, _) => format!("插帧不可用：{e}"),
             (_, false, _) => "插帧：关".to_string(),
-            (_, true, Some(why)) => format!("插帧：开（{why}，这个视频不插）"),
-            (_, true, None) if fps > 0.0 => format!("插帧：开　{fps:.0} 帧 → {:.0} 帧（VideoToolbox）", fps * 2.0),
-            (_, true, None) => "插帧：开（VideoToolbox）".to_string(),
+            (_, true, Err(why)) => format!("插帧：开（{why}，这个视频不插）"),
+            (_, true, Ok(e)) if fps > 0.0 => format!("插帧：开　{fps:.0} 帧 → {:.0} 帧（{}）", fps * 2.0, e.label()),
+            (_, true, Ok(e)) => format!("插帧：开（{}）", e.label()),
         };
         self.notice = Some((text, Instant::now()));
         cx.notify();

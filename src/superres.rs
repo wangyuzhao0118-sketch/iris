@@ -298,7 +298,7 @@ impl SuperRes {
 
 /// CVMetalTexture 里的 Metal 纹理。core-video 的 `get_texture()` 没有 retain 就当成自己持有，
 /// 释放时会多减一次引用导致崩溃，所以这里先 retain 一次
-fn owned_texture(cv: &CVMetalTexture) -> Result<Texture, String> {
+pub(crate) fn owned_texture(cv: &CVMetalTexture) -> Result<Texture, String> {
     unsafe {
         let t = CVMetalTextureGetTexture(cv.as_concrete_TypeRef());
         if t.is_null() {
@@ -461,10 +461,15 @@ fn read_texture(tex: &TextureRef, (w, h): (u32, u32)) -> Vec<u8> {
 
 /// 输出缓冲池：420f、IOSurface 支持（gpui 能直接显示）、Metal 可用
 pub(crate) fn output_pool(w: u32, h: u32) -> Result<CVPixelBufferPool, String> {
+    pixel_pool(PIXEL_FORMAT_420F, w, h)
+}
+
+/// 指定像素格式的缓冲池：IOSurface 支持、Metal 可用
+pub(crate) fn pixel_pool(format: u32, w: u32, h: u32) -> Result<CVPixelBufferPool, String> {
     let key = |k| unsafe { CFString::wrap_under_get_rule(k) };
     let attrs: CFDictionary<CFString, CFType> = unsafe {
         CFDictionary::from_CFType_pairs(&[
-            (key(kCVPixelBufferPixelFormatTypeKey), CFNumber::from(PIXEL_FORMAT_420F as i64).as_CFType()),
+            (key(kCVPixelBufferPixelFormatTypeKey), CFNumber::from(format as i64).as_CFType()),
             (key(kCVPixelBufferWidthKey), CFNumber::from(w as i64).as_CFType()),
             (key(kCVPixelBufferHeightKey), CFNumber::from(h as i64).as_CFType()),
             (key(kCVPixelBufferIOSurfacePropertiesKey), CFDictionary::<CFString, CFType>::from_CFType_pairs(&[]).as_CFType()),
