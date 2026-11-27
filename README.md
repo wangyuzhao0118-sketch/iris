@@ -1,6 +1,14 @@
 # Iris：本地看图看片
 
+中文 | [English](README.en.md)
+
 一个专注于浏览本地图片和视频的 macOS 小软件。打开文件夹后先看缩略图网格，回车进入单张查看，方向键切换，Esc 返回网格。基于 Rust + GPUI，图片用系统自带的 ImageIO 解码，视频用 AVPlayer 硬件解码、Metal 直接绘制。
+
+## 下载
+
+到 [Releases](https://github.com/wangyuzhao0118-sketch/iris/releases) 下载最新的 `Iris-x.y.z-macos-arm64.zip`，解压后把 `Iris.app` 拖进「应用程序」。需要 Apple 芯片的 Mac、macOS 13 或更新。没有经过 Apple 公证，第一次打开时在 Finder 里右键 →「打开」，或者到「系统设置 → 隐私与安全性」里点「仍要打开」。
+
+## 名字
 
 名字取自 iris：既是虹膜，也是相机的光圈；缩写 Ir 是铱，这个元素本身就因彩虹女神 Iris 得名（它的盐类颜色丰富）。图标和 prj22 的 Lithium 同一套样式：黑色圆角方块，白色粗体的元素符号。原来的照片样式图标留在 `assets/icon-options/lumen-photo.svg`。
 
