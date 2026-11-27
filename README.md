@@ -213,3 +213,7 @@ IRIS_TIMING=1 cargo run --release -- ~/Pictures --debug-interval 60 --debug-acti
 - [x] 视频插帧（VideoToolbox）：1080p 及以下、30 帧左右的视频补成 2 倍帧率，C 键开关
 - [x] 4K 插帧（VideoToolbox 光流 + MetalFX）：25 帧及以下的 4K 视频也能补成 2 倍帧率
 - [x] 第二批键盘操作：视频数字键跳转、逐帧、⇧← → 跳 30 秒，⌥1/2/3 筛选，⌘= / ⌘- 缩略图大小，⌘[ / ⌘] 文件夹后退前进
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
